@@ -18,25 +18,30 @@ mkdir -p \
   /etc/opencode
 
 # Enforce process & config privilege separation before dropping root:
-# - /etc/opencode/opencode.json is OpenCode v2's highest-precedence managedSettings path (root:root 0644).
-#   If a legacy pod mounted /etc/leaflow-agent/opencode.json instead, promote it into /etc/opencode/opencode.json.
-# - OpenCode runtime runs as AGENT_UID (10001), while leaflow-agent-shim runs as a separate SHIM_UID (10002)
-#   so shell tools under UID 10001 cannot read /proc/<shim_pid>/environ or tamper with /data/.leaflow state.
+# - /etc/leaflow-agent/* holds read-only control-plane base configs (root:root 0644).
+# - /etc/opencode/ is owned by SHIM_UID (10002:0, mode 0755) so shim can atomically sync discovered
+#   Canopy/BYOK models into /etc/opencode/opencode.json (0644) while agent (UID 10001) remains read-only.
+# - OpenCode harness runs as AGENT_UID (10001), while leaflow-agent-shim runs as SHIM_UID (10002)
+#   so shell tools under UID 10001 cannot read /proc/<shim_pid>/environ or tamper with /data/.leaflow or /etc/opencode.
 if [ "$(id -u)" -eq 0 ]; then
-  if [ ! -e /etc/opencode/opencode.json ] && [ -f /etc/leaflow-agent/opencode.json ]; then
-    cp /etc/leaflow-agent/opencode.json /etc/opencode/opencode.json 2>/dev/null || true
+  if [ -d /etc/leaflow-agent ] && [ -w /etc/leaflow-agent ]; then
+    chown 0:0 /etc/leaflow-agent 2>/dev/null || true
+    chmod 0755 /etc/leaflow-agent 2>/dev/null || true
+    for f in /etc/leaflow-agent/*; do
+      [ -e "$f" ] && [ -w "$f" ] || continue
+      chown 0:0 "$f" 2>/dev/null || true
+      chmod 0644 "$f" 2>/dev/null || true
+    done
   fi
-  for cfgdir in /etc/leaflow-agent /etc/opencode; do
-    if [ -d "${cfgdir}" ] && [ -w "${cfgdir}" ]; then
-      chown 0:0 "${cfgdir}" 2>/dev/null || true
-      chmod 0755 "${cfgdir}" 2>/dev/null || true
-      for f in "${cfgdir}"/*; do
-        [ -e "$f" ] && [ -w "$f" ] || continue
-        chown 0:0 "$f" 2>/dev/null || true
-        chmod 0644 "$f" 2>/dev/null || true
-      done
-    fi
-  done
+  if [ -d /etc/opencode ] && [ -w /etc/opencode ]; then
+    chown "${SHIM_UID}:0" /etc/opencode 2>/dev/null || true
+    chmod 0755 /etc/opencode 2>/dev/null || true
+    for f in /etc/opencode/*; do
+      [ -e "$f" ] && [ -w "$f" ] || continue
+      chown "${SHIM_UID}:0" "$f" 2>/dev/null || true
+      chmod 0644 "$f" 2>/dev/null || true
+    done
+  fi
 
   chown -R "${AGENT_UID}:${AGENT_GID}" \
     "${DATA_ROOT}/workspace" \
@@ -57,9 +62,10 @@ export XDG_DATA_HOME="${DATA_ROOT}/.local/share"
 export XDG_CACHE_HOME="${DATA_ROOT}/.cache"
 export XDG_STATE_HOME="${DATA_ROOT}/.local/state"
 
-# Enforce managed-platform guardrails: disable auto-update, outbound catalog fetch, and workspace config overrides.
+# Enforce managed-platform guardrails: disable auto-update, outbound catalog fetch, free built-in models, and workspace config overrides.
 export OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_DISABLE_MODELS_FETCH=1
+export OPENCODE_DISABLE_FREE_MODELS=1
 export OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1
 export OPENCODE_DISABLE_PROJECT_CONFIG=1
 unset OPENCODE_CONFIG || true
@@ -98,7 +104,20 @@ trap on_signal TERM INT
 
 cd "${DATA_ROOT}/workspace"
 
-# Launch unmodified runtime bound strictly to loopback 127.0.0.1:4096 under AGENT_UID (10001)
+# Materialize /etc/opencode/opencode.json with dynamically discovered Canopy/BYOK models BEFORE starting OpenCode
+# so the very first /harness/model request already exposes the full live catalog.
+if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+  setpriv --reuid="${SHIM_UID}" --regid="${AGENT_GID}" --clear-groups \
+    /usr/local/bin/leaflow-agent-shim --sync-models-once || true
+else
+  /usr/local/bin/leaflow-agent-shim --sync-models-once || true
+fi
+if [ ! -e /etc/opencode/opencode.json ] && [ -f /etc/leaflow-agent/opencode.json ]; then
+  cp /etc/leaflow-agent/opencode.json /etc/opencode/opencode.json 2>/dev/null || true
+  chmod 0644 /etc/opencode/opencode.json 2>/dev/null || true
+fi
+
+# Launch unmodified OpenCode harness bound strictly to loopback 127.0.0.1:4096 under AGENT_UID (10001)
 # and leaflow-agent-shim on :8080 under distinct SHIM_UID (10002) with isolated credentials.
 if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
   env -u LEAFLOW_OPENCODE_PASSWORD \

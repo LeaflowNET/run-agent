@@ -29,6 +29,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     XDG_STATE_HOME=/data/.local/state \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_MODELS_FETCH=1 \
+    OPENCODE_DISABLE_FREE_MODELS=1 \
     OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
     OPENCODE_DISABLE_PROJECT_CONFIG=1 \
     LEAFLOW_AGENT_LISTEN_ADDR=:8080 \
@@ -65,6 +66,8 @@ RUN chmod 0755 /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-en
 RUN mkdir -p /data/workspace /data/sessions /data/.leaflow /etc/leaflow-agent /etc/opencode \
     && chown -R 10001:10001 /data \
     && chown 10002:10001 /data/.leaflow \
+    && chown 10002:0 /etc/opencode \
+    && chmod 0755 /etc/opencode \
     && chmod 0750 /data/.leaflow \
     && chmod 0775 /data/sessions
 

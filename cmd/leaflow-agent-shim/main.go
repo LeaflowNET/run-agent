@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,10 +15,34 @@ import (
 )
 
 func main() {
+	syncModelsOnce := flag.Bool("sync-models-once", false, "sync dynamic models into /etc/opencode/opencode.json and exit")
+	flag.Parse()
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
+
+	modelSyncInterval := agentshim.DefaultModelSyncInterval
+	if raw := strings.TrimSpace(os.Getenv("LEAFLOW_MODEL_SYNC_INTERVAL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 30*time.Second {
+			modelSyncInterval = d
+		}
+	}
+	modelSyncer := agentshim.NewModelSyncer(agentshim.ModelSyncOptions{
+		BaseConfigPath:    envOr("LEAFLOW_OPENCODE_BASE_CONFIG", agentshim.DefaultBaseOpenCodeConfigPath),
+		ManagedConfigPath: envOr("LEAFLOW_OPENCODE_MANAGED_CONFIG", agentshim.DefaultManagedOpenCodeConfigPath),
+		Interval:          modelSyncInterval,
+		Logger:            logger,
+	})
+	if *syncModelsOnce {
+		syncCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if _, err := modelSyncer.SyncOnce(syncCtx); err != nil {
+			logger.Warn("initial model catalog sync completed with warning", "err", err)
+		}
+		return
+	}
 
 	listenAddr := envOr("LEAFLOW_AGENT_LISTEN_ADDR", ":8080")
 	shimConfigPath := envOr("LEAFLOW_AGENT_SHIM_CONFIG", agentshim.DefaultShimConfigPath)
@@ -79,8 +104,9 @@ func main() {
 		Logger:    logger,
 	})
 
-	// Launch model-based supervised permission auto-reviewer in the background.
+	// Launch model-based supervised permission auto-reviewer and periodic dynamic model catalog sync.
 	go shimServer.Reviewer().Run(ctx)
+	go modelSyncer.Run(ctx)
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
