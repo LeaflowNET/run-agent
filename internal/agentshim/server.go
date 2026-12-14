@@ -118,13 +118,13 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/tasks/{task_id}", s.handleA2ARESTGetTask)
 	mux.HandleFunc("POST /v1/tasks/{task_id}", s.handleA2ARESTTaskAction)
 
-	// Authenticated OpenCode v2 HTTP + SSE passthrough (requires agent:admin scope).
-	// Exposed under both /runtime/* (control-plane neutral alias) and /opencode/* (direct OpenCode alias).
-	mux.HandleFunc("GET /runtime-guard/reviews", s.handleRuntimeGuardReviews)
-	mux.HandleFunc("/opencode/", s.handleRuntimeProxy)
-	mux.HandleFunc("/opencode", s.handleRuntimeProxy)
-	mux.HandleFunc("/runtime/", s.handleRuntimeProxy)
-	mux.HandleFunc("/runtime", s.handleRuntimeProxy)
+	// Authenticated OpenCode Harness HTTP + SSE passthrough (requires agent:admin scope).
+	// Exposed under /harness/* (canonical OpenCode harness endpoint) and /opencode/* (direct OpenCode alias).
+	mux.HandleFunc("GET /harness-guard/reviews", s.handleHarnessGuardReviews)
+	mux.HandleFunc("/harness/", s.handleHarnessProxy)
+	mux.HandleFunc("/harness", s.handleHarnessProxy)
+	mux.HandleFunc("/opencode/", s.handleHarnessProxy)
+	mux.HandleFunc("/opencode", s.handleHarnessProxy)
 
 	return corsMiddleware(mux)
 }

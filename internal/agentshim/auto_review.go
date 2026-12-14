@@ -583,9 +583,9 @@ func parseReviewVerdict(raw string) (decision, reason string, ok bool) {
 	return dec, reason, true
 }
 
-// handleRuntimeGuardReviews serves GET /runtime-guard/reviews (agent:admin scope)
+// handleHarnessGuardReviews serves GET /harness-guard/reviews (agent:admin scope)
 // so the Console UI can display recent Auto-Review decisions and escalation reasons.
-func (s *Server) handleRuntimeGuardReviews(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHarnessGuardReviews(w http.ResponseWriter, r *http.Request) {
 	st := s.config.State()
 	if st == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})

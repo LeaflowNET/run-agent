@@ -56,11 +56,11 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 
 	adminKey := "lfag_live_admin_review_test_key_001"
 	reloader, err := NewStaticConfigReloader(agentspec.ShimConfig{
-		AgentID:             "runagt_review_test",
+		AgentID:             "agt_review_test",
 		ProjectID:           "01900000-0000-7000-8000-000000000099",
 		Slug:                "review-bot",
 		Name:                "Review Bot",
-		RuntimeType:         "standard",
+		HarnessType:         "opencode",
 		PermissionsMode:     "supervised",
 		DataRootDir:         "/data",
 		DefaultWorkspaceDir: "/data/workspace",
@@ -167,13 +167,13 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Len(t, replies, 3, "failed model review must fail-closed (escalate, not auto-allow)")
 	mu.Unlock()
 
-	// 7. Authenticated GET /runtime-guard/reviews returns newest-first audit trail.
-	reqUnauth := httptest.NewRequest(http.MethodGet, "/runtime-guard/reviews", nil)
+	// 7. Authenticated GET /harness-guard/reviews returns newest-first audit trail.
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/harness-guard/reviews", nil)
 	recUnauth := httptest.NewRecorder()
 	srv.Routes().ServeHTTP(recUnauth, reqUnauth)
 	require.Equal(t, http.StatusUnauthorized, recUnauth.Code)
 
-	reqAuth := httptest.NewRequest(http.MethodGet, "/runtime-guard/reviews", nil)
+	reqAuth := httptest.NewRequest(http.MethodGet, "/harness-guard/reviews", nil)
 	reqAuth.Header.Set("Authorization", "Bearer "+adminKey)
 	recAuth := httptest.NewRecorder()
 	srv.Routes().ServeHTTP(recAuth, reqAuth)

@@ -46,8 +46,8 @@ type ShimConfig struct {
 	Slug                 string         `json:"slug"`
 	Name                 string         `json:"name"`
 	Description          string         `json:"description,omitempty"`
-	AgentURL             string         `json:"agent_url,omitempty"`
-	RuntimeType           string         `json:"runtime_type"`
+	AgentURL              string         `json:"agent_url,omitempty"`
+	HarnessType           string         `json:"harness_type"`
 	PermissionsMode       string         `json:"permissions_mode,omitempty"`
 	AutoReviewPermissions *bool          `json:"auto_review_permissions,omitempty"`
 	A2AEnabled            bool           `json:"a2a_enabled"`

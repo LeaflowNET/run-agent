@@ -242,9 +242,9 @@ func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) ma
 		card["metadata"] = map[string]any{
 			"agent_id":           cfg.AgentID,
 			"slug":               cfg.Slug,
-			"runtime_type":       cfg.RuntimeType,
+			"harness_type":       cfg.HarnessType,
 			"a2a_workspace_mode": effectiveA2AWorkspaceMode(cfg),
-			"runtime_url":        baseURL + "/runtime",
+			"harness_url":        baseURL + "/harness",
 		}
 	}
 	return card

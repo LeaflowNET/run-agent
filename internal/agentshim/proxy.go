@@ -41,10 +41,10 @@ var inspectedPathKeys = map[string]struct{}{
 	"to":          {},
 }
 
-// handleRuntimeProxy reverse-proxies authenticated `/runtime/*` and `/opencode/*` traffic to the
-// local runtime's `/api/*` HTTP & SSE surface while strictly jailing all requested paths under `/data`
+// handleHarnessProxy reverse-proxies authenticated `/harness/*` and `/opencode/*` traffic to the
+// local OpenCode harness `/api/*` HTTP & SSE surface while strictly jailing all requested paths under `/data`
 // and enforcing permissions_mode guardrails on interactive PTY, MCP/automation, and config mutation endpoints.
-func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 	st := s.config.State()
 	if st == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})
@@ -60,7 +60,7 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(subpath, "/opencode"):
 		subpath = strings.TrimPrefix(subpath, "/opencode")
 	default:
-		subpath = strings.TrimPrefix(subpath, "/runtime")
+		subpath = strings.TrimPrefix(subpath, "/harness")
 	}
 	if subpath == "" {
 		subpath = "/"
@@ -71,7 +71,7 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 	cleanSubpath := filepath.Clean(subpath)
 
 	// 1. Block platform-managed config/credential/automation/MCP mutations and restricted shell/PTY/FS endpoints.
-	if err := enforceRuntimeEndpointPolicy(r.Method, cleanSubpath, st.cfg.PermissionsMode); err != nil {
+	if err := enforceHarnessEndpointPolicy(r.Method, cleanSubpath, st.cfg.PermissionsMode); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": map[string]string{
 				"code":    "FORBIDDEN_ENDPOINT",
@@ -103,7 +103,7 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 
 	target, err := url.Parse(s.opencode.BaseURL())
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid agent runtime upstream url"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid OpenCode harness upstream url"})
 		return
 	}
 
@@ -139,12 +139,39 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 			if auth := s.opencode.AuthHeader(); auth != "" {
 				outReq.Header.Set("Authorization", auth)
 			}
+			// Strip browser cross-site / CSRF fetch metadata, cookies, and external forwarded host headers
+			// before proxying to loopback OpenCode (:4096). Shim has already authenticated the caller via
+			// non-cookie Bearer token and owns external CORS headers; forwarding Sec-Fetch-Site: cross-site
+			// or external Origin triggers OpenCode's built-in loopback CSRF guard (403 ForbiddenError).
+			for _, hdr := range []string{
+				"Origin",
+				"Referer",
+				"Cookie",
+				"Sec-Fetch-Site",
+				"Sec-Fetch-Mode",
+				"Sec-Fetch-Dest",
+				"Sec-Fetch-User",
+				"X-Forwarded-Host",
+				"X-Forwarded-Proto",
+				"Forwarded",
+			} {
+				outReq.Header.Del(hdr)
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Keep shim's corsMiddleware as the sole authoritative CORS response writer.
+			resp.Header.Del("Access-Control-Allow-Origin")
+			resp.Header.Del("Access-Control-Allow-Methods")
+			resp.Header.Del("Access-Control-Allow-Headers")
+			resp.Header.Del("Access-Control-Allow-Credentials")
+			resp.Header.Del("Access-Control-Max-Age")
+			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			writeJSON(rw, http.StatusBadGateway, map[string]any{
 				"error": map[string]string{
-					"code":    "AGENT_RUNTIME_ERROR",
-					"message": "agent runtime upstream unavailable",
+					"code":    "AGENT_HARNESS_ERROR",
+					"message": "OpenCode harness upstream unavailable",
 				},
 			})
 		},
@@ -156,17 +183,17 @@ func isMutationMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
-func enforceRuntimeEndpointPolicy(method, cleanSubpath, permissionsMode string) error {
+func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) error {
 	low := strings.ToLower(cleanSubpath)
 	mutating := isMutationMethod(method)
 
 	// Always block credential reads/writes via proxy (never leak stored provider secrets).
 	if low == "/credential" || strings.HasPrefix(low, "/credential/") ||
 		low == "/experimental/credential" || strings.HasPrefix(low, "/experimental/credential/") {
-		return fmt.Errorf("runtime credential endpoints are managed through the control plane API")
+		return fmt.Errorf("harness credential endpoints are managed through the control plane API")
 	}
 
-	// Never allow runtime proxy callers to mutate platform-managed config, MCP servers,
+	// Never allow harness proxy callers to mutate platform-managed config, MCP servers,
 	// automations, saved permissions, or session shell environments.
 	if mutating {
 		if low == "/config" || strings.HasPrefix(low, "/config/") ||
@@ -177,7 +204,7 @@ func enforceRuntimeEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 			low == "/experimental/automation" || strings.HasPrefix(low, "/experimental/automation/") ||
 			low == "/permission/saved" || strings.HasPrefix(low, "/permission/saved/") ||
 			strings.HasSuffix(low, "/environment") {
-			return fmt.Errorf("runtime configuration, MCP, automations, and saved permissions must be managed through the control plane API")
+			return fmt.Errorf("harness configuration, MCP, automations, and saved permissions must be managed through the control plane API")
 		}
 	}
 
@@ -271,7 +298,7 @@ func checkJailedPath(rawVal, dataRoot, defaultWorkspace string, blockProtectedCo
 		return fmt.Errorf("requested path %q must be inside %s", rawVal, dataRoot)
 	}
 	if blockProtectedConfig && isProtectedOpenCodeConfigPath(canonical) {
-		return fmt.Errorf("modifying runtime config file %q is not permitted", rawVal)
+		return fmt.Errorf("modifying OpenCode harness config file %q is not permitted", rawVal)
 	}
 	return nil
 }
@@ -344,7 +371,7 @@ func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataR
 				if isSessionMutation {
 					if m, ok := parsed.(map[string]any); ok {
 						if _, hasPerms := m["permissions"]; hasPerms {
-							return fmt.Errorf("overriding session permissions via runtime proxy is forbidden under permissions_mode=%s", permissionsMode)
+							return fmt.Errorf("overriding session permissions via harness proxy is forbidden under permissions_mode=%s", permissionsMode)
 						}
 					}
 				}

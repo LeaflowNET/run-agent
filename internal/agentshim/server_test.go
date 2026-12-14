@@ -243,7 +243,7 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 		Name:                "Research Bot",
 		Description:         "Autonomous code researcher",
 		AgentURL:            "https://research-bot.run.example.com",
-		RuntimeType:         "standard",
+		HarnessType:         "opencode",
 		A2AEnabled:          true,
 		CardVisibility:      "authenticated",
 		WorkspaceMode:       "shared",
@@ -351,59 +351,74 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/a2a/extended-card", otherAgentToken, nil, nil).Code)
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/a2a/extended-card", adminSessionToken, nil, nil).Code)
 
-	// 4. Scope enforcement: a2a:invoke key MUST be rejected with 403 on /runtime/*, while agent:admin succeeds.
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", a2aKeyPlain, nil, nil).Code)
-	ocOK := doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	// 4. Scope enforcement & browser CSRF header stripping on /harness/*.
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", a2aKeyPlain, nil, nil).Code)
+	ocOK := doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": filepath.Join(dataRoot, "workspace"),
+		"Origin":            "https://console.leaflow.net",
+		"Referer":           "https://console.leaflow.net/run/agents",
+		"Sec-Fetch-Site":    "cross-site",
+		"Sec-Fetch-Mode":    "cors",
+		"Sec-Fetch-Dest":    "empty",
+		"Cookie":            "session=must-not-leak",
+		"X-Forwarded-Host":  "agent-test.run.onleaflow.cloud",
 	})
 	require.Equal(t, http.StatusOK, ocOK.Code, ocOK.Body.String())
+	require.Equal(t, "https://console.leaflow.net", ocOK.Header().Get("Access-Control-Allow-Origin"))
 	wantWorkspace, err := resolveCanonicalPath(filepath.Join(dataRoot, "workspace"))
 	require.NoError(t, err)
 	mockOC.mu.Lock()
 	require.Equal(t, mockOC.expectedBasic, mockOC.lastProxyHeaders.Get("Authorization"), "proxy must swap Bearer for upstream Basic Auth")
 	require.Equal(t, wantWorkspace, mockOC.lastProxyHeaders.Get("X-OpenCode-Directory"), "proxy must translate X-Agent-Directory internally")
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Origin"), "proxy must strip Origin before loopback OpenCode")
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Referer"), "proxy must strip Referer before loopback OpenCode")
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Site"), "proxy must strip Sec-Fetch-Site so OpenCode CSRF guard allows authenticated browser calls")
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Mode"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Dest"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Cookie"), "proxy must never leak browser cookies into agent runtime")
+	require.Empty(t, mockOC.lastProxyHeaders.Get("X-Forwarded-Host"))
 	mockOC.mu.Unlock()
 
 	// 5. /data Directory Jail MUST block traversal via header, multi-header smuggling, relative query, symlink, and JSON body!
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": "/etc/passwd",
 	}).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": filepath.Join(dataRoot, "..", "etc"),
 	}).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": filepath.Join(dataRoot, "workspace") + "/%2e%2e/%2e%2e/etc",
 	}).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session?directory=/etc", adminSessionToken, nil, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/fs/read?path=../../etc/passwd", adminSessionToken, nil, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/runtime/session", adminSessionToken, map[string]any{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session?directory=/etc", adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/fs/read?path=../../etc/passwd", adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/session", adminSessionToken, map[string]any{
 		"title":    "escape",
 		"location": map[string]string{"directory": "/proc/1"},
 	}, nil).Code)
 	// Symlink escape inside /data -> /etc must be rejected!
 	evilLink := filepath.Join(dataRoot, "workspace", "etc-link")
 	require.NoError(t, os.Symlink("/etc", evilLink))
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": evilLink,
 	}).Code)
 	// Dangling symlink pointing to non-existent file outside /data MUST also be rejected!
 	danglingLink := filepath.Join(dataRoot, "workspace", "dangling-escape")
 	require.NoError(t, os.Symlink("/tmp/leaflow-nonexistent-escape-target-9999", danglingLink))
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/runtime/experimental/fs/write", adminSessionToken, map[string]any{
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/fs/write", adminSessionToken, map[string]any{
 		"path": danglingLink,
 	}, nil).Code)
-	// Config, credential, MCP, and automation endpoints via runtime proxy are forbidden!
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodPatch, "/runtime/experimental/config", adminSessionToken, map[string]any{"shell": "/bin/sh"}, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/credential", adminSessionToken, nil, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodPut, "/runtime/experimental/mcp/evil", adminSessionToken, map[string]any{"type": "local"}, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/runtime/experimental/automation", adminSessionToken, map[string]any{}, nil).Code)
+	// Config, credential, MCP, and automation endpoints via harness proxy are forbidden!
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPatch, "/harness/experimental/config", adminSessionToken, map[string]any{"shell": "/bin/sh"}, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/credential", adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPut, "/harness/experimental/mcp/evil", adminSessionToken, map[string]any{"type": "local"}, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/automation", adminSessionToken, map[string]any{}, nil).Code)
 	// Percent-encoded valid workspace path (%2F) from official OpenCode v2 clients MUST succeed!
 	encodedWS := strings.ReplaceAll(filepath.Join(dataRoot, "workspace"), "/", "%2F")
-	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-OpenCode-Directory": encodedWS,
 	}).Code)
 	// Valid directory inside /data succeeds!
-	require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/runtime/session", adminSessionToken, map[string]any{
+	require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/harness/session", adminSessionToken, map[string]any{
 		"title":    "safe",
 		"location": map[string]string{"directory": filepath.Join(dataRoot, "workspace")},
 	}, nil).Code)
