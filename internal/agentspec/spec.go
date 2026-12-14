@@ -58,6 +58,7 @@ type ShimConfig struct {
 	SessionsRootDir      string         `json:"sessions_root_dir"`
 	DataRootDir          string         `json:"data_root_dir"`
 	A2ASkills            []A2ASkill     `json:"a2a_skills,omitempty"`
+	OAuthIssuer          string         `json:"oauth_issuer,omitempty"`
 	SessionTokenPubB64   string         `json:"session_token_pub_b64,omitempty"`
 	APIKeys              []ShimKeyEntry `json:"api_keys,omitempty"`
 	ConfigGeneration     int64          `json:"config_generation"`

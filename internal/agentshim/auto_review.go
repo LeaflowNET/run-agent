@@ -592,7 +592,7 @@ func (s *Server) handleHarnessGuardReviews(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeAgentAdmin); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	reviews := s.reviewer.RecentReviews()

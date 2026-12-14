@@ -51,7 +51,7 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeAgentAdmin); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 

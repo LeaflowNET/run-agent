@@ -110,6 +110,37 @@ func extractBearerToken(header string) string {
 	return strings.TrimSpace(h[7:])
 }
 
+func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	if status == http.StatusUnauthorized {
+		challenge := `Bearer realm="leaflow-agent"`
+		if st := s.config.State(); st != nil {
+			if issuer := strings.TrimRight(strings.TrimSpace(st.cfg.OAuthIssuer), "/"); issuer != "" {
+				if baseURL := resolveAgentBaseURL(st.cfg, r); baseURL != "" {
+					challenge = `Bearer realm="leaflow-agent", resource_metadata="` + baseURL + `/.well-known/oauth-protected-resource"`
+				}
+			}
+		}
+		w.Header().Set("WWW-Authenticate", challenge)
+	}
+	errObj := map[string]any{
+		"code":    status,
+		"status":  authErrorCode(status),
+		"message": msg,
+	}
+	if reason := authErrorReason(status); reason != "" {
+		errObj["details"] = []map[string]any{
+			{
+				"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+				"reason": reason,
+				"domain": "a2a-protocol.org",
+			},
+		}
+	}
+	writeJSON(w, status, map[string]any{
+		"error": errObj,
+	})
+}
+
 func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="leaflow-agent"`)

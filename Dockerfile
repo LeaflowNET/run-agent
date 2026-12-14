@@ -12,7 +12,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN go build -trimpath -ldflags="-s -w" -o /out/leaflow-agent-shim ./cmd/leaflow-agent-shim
 
-# Stage 2: Managed Agent Runtime Image (Unmodified OpenCode v2 + leaflow-agent-shim + developer toolchain)
+# Stage 2: Managed Agent Runtime Image (Unmodified OpenCode v2 + leaflow-agent-shim + developer & MCP toolchain)
 FROM node:22-bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/LeaflowNET/run-agent" \
@@ -32,18 +32,27 @@ ENV DEBIAN_FRONTEND=noninteractive \
     OPENCODE_DISABLE_FREE_MODELS=1 \
     OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
     OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium \
+    PLAYWRIGHT_MCP_EXECUTABLE_PATH=/usr/bin/chromium \
+    PLAYWRIGHT_MCP_HEADLESS=true \
+    PLAYWRIGHT_MCP_SANDBOX=false \
+    CHROME_PATH=/usr/bin/chromium \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
     LEAFLOW_AGENT_LISTEN_ADDR=:8080 \
     LEAFLOW_AGENT_SHIM_CONFIG=/etc/leaflow-agent/shim.json \
     LEAFLOW_OPENCODE_URL=http://127.0.0.1:4096
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      chromium \
       curl \
+      fonts-liberation \
       git \
       jq \
       openssh-client \
       python3 \
       python3-pip \
+      python3-venv \
       ripgrep \
       fd-find \
       bash \
@@ -59,6 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && (id -u agent >/dev/null 2>&1 || useradd -m -u 10001 -s /bin/bash -d /data agent) \
     && (id -u shim >/dev/null 2>&1 || useradd -M -u 10002 -g 10001 -s /usr/sbin/nologin shim)
 
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --from=shim-builder /out/leaflow-agent-shim /usr/local/bin/leaflow-agent-shim
 COPY entrypoint.sh /usr/local/bin/leaflow-agent-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-entrypoint.sh

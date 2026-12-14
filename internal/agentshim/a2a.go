@@ -316,7 +316,7 @@ func (s *Server) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.EqualFold(st.cfg.CardVisibility, "authenticated") {
 		if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-			writeAuthError(w, status, msg)
+			s.writeAuthError(w, r, status, msg)
 			return
 		}
 	}
@@ -335,7 +335,7 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {
@@ -344,7 +344,7 @@ func (s *Server) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, buildAgentCard(st.cfg, r, true))
 }
 
-func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) map[string]any {
+func resolveAgentBaseURL(cfg agentspec.ShimConfig, r *http.Request) string {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.AgentURL), "/")
 	if baseURL == "" && r != nil && r.Host != "" {
 		scheme := "https"
@@ -355,6 +355,34 @@ func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) ma
 		}
 		baseURL = scheme + "://" + r.Host
 	}
+	return baseURL
+}
+
+// handleOAuthProtectedResource serves RFC 9728 OAuth 2.0 Protected Resource Metadata so
+// standard A2A clients (including `a2a auth login` and `--oauth auto`) can discover the
+// Leaflow Run OAuth 2.0 Authorization Server automatically.
+func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
+	st := s.config.State()
+	if st == nil || !st.cfg.A2AEnabled {
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
+		return
+	}
+	issuer := strings.TrimRight(strings.TrimSpace(st.cfg.OAuthIssuer), "/")
+	if issuer == "" {
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "OAuth 2.0 is not configured for this agent")
+		return
+	}
+	baseURL := resolveAgentBaseURL(st.cfg, r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resource":                 baseURL,
+		"authorization_servers":    []string{issuer},
+		"scopes_supported":         []string{agenttoken.ScopeA2AInvoke, agenttoken.ScopeAgentAdmin},
+		"bearer_methods_supported": []string{"header"},
+	})
+}
+
+func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) map[string]any {
+	baseURL := resolveAgentBaseURL(cfg, r)
 
 	skills := make([]map[string]any, 0, len(cfg.A2ASkills))
 	if extended {
@@ -387,6 +415,61 @@ func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) ma
 		desc = "Leaflow Managed Agent"
 	}
 
+	securitySchemes := map[string]any{
+		"bearerAuth": map[string]any{
+			"httpAuthSecurityScheme": map[string]string{
+				"scheme":       "Bearer",
+				"bearerFormat": "Leaflow Agent API Key (lfag_*) or Ed25519 Session Token",
+				"description":  "Authenticate with a Leaflow Agent API Key (lfag_live_...) or Ed25519 Session Token via Authorization: Bearer <token>.",
+			},
+		},
+		"apiKeyHeader": map[string]any{
+			"apiKeySecurityScheme": map[string]string{
+				"name":        "X-API-Key",
+				"location":    "header",
+				"description": "Authenticate with a Leaflow Agent API Key (lfag_live_...) via the X-API-Key header.",
+			},
+		},
+	}
+	securityRequirements := []map[string]any{
+		{
+			"schemes": map[string]any{
+				"bearerAuth": map[string]any{},
+			},
+		},
+		{
+			"schemes": map[string]any{
+				"apiKeyHeader": map[string]any{},
+			},
+		},
+	}
+	if issuer := strings.TrimRight(strings.TrimSpace(cfg.OAuthIssuer), "/"); issuer != "" {
+		securitySchemes["oauth2Auth"] = map[string]any{
+			"oauth2SecurityScheme": map[string]any{
+				"description":       "Sign in interactively with Leaflow OAuth 2.0 (supports `a2a auth login` PKCE & `--device` Device Flow).",
+				"oauth2MetadataUrl": issuer + "/.well-known/oauth-authorization-server",
+				"flows": map[string]any{
+					"authorizationCode": map[string]any{
+						"authorizationUrl": issuer + "/oauth/authorize",
+						"tokenUrl":         issuer + "/oauth/token",
+						"pkceRequired":     true,
+						"scopes": map[string]string{
+							agenttoken.ScopeA2AInvoke:  "Invoke A2A protocol endpoints",
+							agenttoken.ScopeAgentAdmin: "Manage OpenCode Harness sessions and tools",
+						},
+					},
+				},
+			},
+		}
+		securityRequirements = append(securityRequirements, map[string]any{
+			"schemes": map[string]any{
+				"oauth2Auth": map[string]any{
+					"list": []string{agenttoken.ScopeA2AInvoke},
+				},
+			},
+		})
+	}
+
 	card := map[string]any{
 		"name":        cfg.Name,
 		"description": desc,
@@ -412,37 +495,11 @@ func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) ma
 			"pushNotifications": false,
 			"extendedAgentCard": true,
 		},
-		"defaultInputModes":  []string{"text/plain", "application/json"},
-		"defaultOutputModes": []string{"text/plain", "application/json"},
-		"skills":             skills,
-		"securitySchemes": map[string]any{
-			"bearerAuth": map[string]any{
-				"httpAuthSecurityScheme": map[string]string{
-					"scheme":       "Bearer",
-					"bearerFormat": "Leaflow Agent API Key (lfag_*) or Ed25519 Session Token",
-					"description":  "Authenticate with a Leaflow Agent API Key (lfag_live_...) or Ed25519 Session Token via Authorization: Bearer <token>.",
-				},
-			},
-			"apiKeyHeader": map[string]any{
-				"apiKeySecurityScheme": map[string]string{
-					"name":        "X-API-Key",
-					"location":    "header",
-					"description": "Authenticate with a Leaflow Agent API Key (lfag_live_...) via the X-API-Key header.",
-				},
-			},
-		},
-		"securityRequirements": []map[string]any{
-			{
-				"schemes": map[string]any{
-					"bearerAuth": map[string]any{},
-				},
-			},
-			{
-				"schemes": map[string]any{
-					"apiKeyHeader": map[string]any{},
-				},
-			},
-		},
+		"defaultInputModes":    []string{"text/plain", "application/json"},
+		"defaultOutputModes":   []string{"text/plain", "application/json"},
+		"skills":               skills,
+		"securitySchemes":      securitySchemes,
+		"securityRequirements": securityRequirements,
 	}
 	return card
 }
@@ -462,7 +519,7 @@ func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if ver := strings.TrimSpace(r.Header.Get("A2A-Version")); ver != "" && !isSupportedA2AVersion(ver) {
@@ -698,7 +755,7 @@ func (s *Server) handleA2ARESTPushConfigUnsupported(w http.ResponseWriter, r *ht
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	writeA2ARESTErrorWithReason(w, http.StatusBadRequest, "FAILED_PRECONDITION", "PUSH_NOTIFICATION_NOT_SUPPORTED", "push notifications are not supported by this agent")
@@ -723,7 +780,7 @@ func (s *Server) handleA2ARESTSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {
@@ -749,7 +806,7 @@ func (s *Server) handleA2ARESTStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {
@@ -770,7 +827,7 @@ func (s *Server) handleA2ARESTListTasks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {
@@ -815,7 +872,7 @@ func (s *Server) handleA2ARESTGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {
@@ -843,7 +900,7 @@ func (s *Server) handleA2ARESTTaskAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
-		writeAuthError(w, status, msg)
+		s.writeAuthError(w, r, status, msg)
 		return
 	}
 	if !checkRESTA2AVersion(w, r) {

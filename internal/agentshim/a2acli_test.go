@@ -51,6 +51,7 @@ func TestA2ACLICompatibility(t *testing.T) {
 		A2ASkills: []agentspec.A2ASkill{
 			{ID: "coding", Name: "Coding", Description: "Autonomous coding agent", Tags: []string{"code", "ops"}},
 		},
+		OAuthIssuer: "https://run.leaflow.cloud",
 		APIKeys: []agentspec.ShimKeyEntry{
 			{
 				ID:        "key-1",

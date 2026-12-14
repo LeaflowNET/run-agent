@@ -105,8 +105,10 @@ func (s *Server) Routes() http.Handler {
 	// Health / Readiness probe (used by Leaflow Run startup/readiness/liveness probes).
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
-	// A2A v1.0 Discovery.
+	// A2A v1.0 Discovery & RFC 9728 OAuth 2.0 Protected Resource Metadata.
 	mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/{rest...}", s.handleOAuthProtectedResource)
 	mux.HandleFunc("GET /v1/extendedAgentCard", s.handleExtendedAgentCard)
 	mux.HandleFunc("GET /a2a/extended-card", s.handleExtendedAgentCard)
 
