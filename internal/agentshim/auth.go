@@ -31,12 +31,22 @@ func (s *Server) authenticate(r *http.Request, requiredScope string) (*Identity,
 	}
 
 	token := extractBearerToken(r.Header.Get("Authorization"))
+	fromAPIKeyHeader := false
 	if token == "" {
-		return nil, http.StatusUnauthorized, "missing Bearer token"
+		if keyHdr := strings.TrimSpace(r.Header.Get("X-API-Key")); keyHdr != "" {
+			token = keyHdr
+			fromAPIKeyHeader = true
+		}
+	}
+	if token == "" {
+		return nil, http.StatusUnauthorized, "missing credentials (provide Authorization: Bearer <token> or X-API-Key: <lfag_...>)"
 	}
 
 	// Path 1: Long-lived Agent API Key (`lfag_live_...`), verified locally against SHA-256 hashes in shim.json.
-	if strings.HasPrefix(token, apiKeyPrefix) {
+	if fromAPIKeyHeader || strings.HasPrefix(token, apiKeyPrefix) {
+		if !strings.HasPrefix(token, apiKeyPrefix) {
+			return nil, http.StatusUnauthorized, "invalid agent API key"
+		}
 		sum := sha256.Sum256([]byte(token))
 		nowUnix := s.now().UTC().Unix()
 
@@ -104,24 +114,46 @@ func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="leaflow-agent"`)
 	}
+	errObj := map[string]any{
+		"code":    status,
+		"status":  authErrorCode(status),
+		"message": msg,
+	}
+	if reason := authErrorReason(status); reason != "" {
+		errObj["details"] = []map[string]any{
+			{
+				"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+				"reason": reason,
+				"domain": "a2a-protocol.org",
+			},
+		}
+	}
 	writeJSON(w, status, map[string]any{
-		"error": map[string]string{
-			"code":    authErrorCode(status),
-			"message": msg,
-		},
+		"error": errObj,
 	})
+}
+
+func authErrorReason(status int) string {
+	switch status {
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "UNAUTHORIZED"
+	default:
+		return ""
+	}
 }
 
 func authErrorCode(status int) string {
 	switch status {
 	case http.StatusUnauthorized:
-		return "UNAUTHORIZED"
+		return "UNAUTHENTICATED"
 	case http.StatusForbidden:
-		return "FORBIDDEN"
+		return "PERMISSION_DENIED"
 	case http.StatusServiceUnavailable:
 		return "UNAVAILABLE"
 	default:
-		return "AUTH_ERROR"
+		return "INTERNAL"
 	}
 }
 

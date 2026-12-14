@@ -107,6 +107,7 @@ func (s *Server) Routes() http.Handler {
 
 	// A2A v1.0 Discovery.
 	mux.HandleFunc("GET /.well-known/agent-card.json", s.handleAgentCard)
+	mux.HandleFunc("GET /v1/extendedAgentCard", s.handleExtendedAgentCard)
 	mux.HandleFunc("GET /a2a/extended-card", s.handleExtendedAgentCard)
 
 	// A2A v1.0 JSON-RPC 2.0 endpoint.
@@ -115,8 +116,11 @@ func (s *Server) Routes() http.Handler {
 	// A2A v1.0 HTTP+JSON REST bindings.
 	mux.HandleFunc("POST /v1/message:send", s.handleA2ARESTSend)
 	mux.HandleFunc("POST /v1/message:stream", s.handleA2ARESTStream)
+	mux.HandleFunc("GET /v1/tasks", s.handleA2ARESTListTasks)
 	mux.HandleFunc("GET /v1/tasks/{task_id}", s.handleA2ARESTGetTask)
 	mux.HandleFunc("POST /v1/tasks/{task_id}", s.handleA2ARESTTaskAction)
+	mux.HandleFunc("/v1/tasks/{task_id}/pushNotificationConfigs", s.handleA2ARESTPushConfigUnsupported)
+	mux.HandleFunc("/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}", s.handleA2ARESTPushConfigUnsupported)
 
 	// Authenticated OpenCode Harness HTTP + SSE passthrough (requires agent:admin scope).
 	// Exposed under /harness/* (canonical OpenCode harness endpoint) and /opencode/* (direct OpenCode alias).
@@ -163,7 +167,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Agent-Directory, X-Workspace-Directory")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, Accept, A2A-Version, A2A-Extensions, X-Agent-Directory, X-Workspace-Directory")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}

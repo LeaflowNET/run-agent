@@ -34,8 +34,19 @@ type mockOpenCodeServer struct {
 	promptsReceived  []map[string]any
 	interruptedIDs   []string
 	lastProxyHeaders http.Header
-	eventCh          chan OCEvent
+	subscribers      map[chan OCEvent]struct{}
 	server           *httptest.Server
+}
+
+func (m *mockOpenCodeServer) broadcast(ev OCEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ch := range m.subscribers {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
@@ -43,7 +54,7 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 	m := &mockOpenCodeServer{
 		expectedBasic: "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:"+password)),
 		healthStatus:  http.StatusOK,
-		eventCh:       make(chan OCEvent, 32),
+		subscribers:   make(map[chan OCEvent]struct{}),
 	}
 	mux := http.NewServeMux()
 	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
@@ -111,19 +122,19 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 
 		// Push streaming events asynchronously for message/stream callers.
 		go func() {
-			time.Sleep(10 * time.Millisecond)
-			m.eventCh <- OCEvent{
+			time.Sleep(15 * time.Millisecond)
+			m.broadcast(OCEvent{
 				Type: "session.text.delta",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q,"delta":"Hello "}`, sessID)),
-			}
-			m.eventCh <- OCEvent{
+			})
+			m.broadcast(OCEvent{
 				Type: "session.text.delta",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q,"delta":"from OpenCode!"}`, sessID)),
-			}
-			m.eventCh <- OCEvent{
+			})
+			m.broadcast(OCEvent{
 				Type: "session.execution.succeeded",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q}`, sessID)),
-			}
+			})
 		}()
 
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"id": "msg_user_1"}})
@@ -196,6 +207,16 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		sub := make(chan OCEvent, 32)
+		m.mu.Lock()
+		m.subscribers[sub] = struct{}{}
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.subscribers, sub)
+			m.mu.Unlock()
+		}()
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
@@ -206,7 +227,7 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 			select {
 			case <-r.Context().Done():
 				return
-			case ev := <-m.eventCh:
+			case ev := <-sub:
 				raw, _ := json.Marshal(ev)
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 				flusher.Flush()
@@ -341,7 +362,9 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 
 	cardAuth := doReq(http.MethodGet, "/.well-known/agent-card.json", a2aKeyPlain, nil, nil)
 	require.Equal(t, http.StatusOK, cardAuth.Code, cardAuth.Body.String())
+	require.Contains(t, cardAuth.Body.String(), `"supportedInterfaces"`)
 	require.Contains(t, cardAuth.Body.String(), `"protocolVersion":"1.0"`)
+	require.Contains(t, cardAuth.Body.String(), `"httpAuthSecurityScheme"`)
 	require.Contains(t, cardAuth.Body.String(), `"code-audit"`)
 
 	// 3. Mint short-lived Ed25519 Session Token (agent:admin) and verify access & wrong-agent rejection.
@@ -472,7 +495,7 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, "completed", sendResp.Result.Status.State)
 	require.Equal(t, "../../evil-ctx-1", sendResp.Result.ContextID)
 	require.Len(t, sendResp.Result.Artifacts, 1)
-	require.Equal(t, "Hello from OpenCode!", sendResp.Result.Artifacts[0].Parts[0].Text)
+	require.Equal(t, "Hello from OpenCode!", sendResp.Result.Artifacts[0].Parts[0].TextValue())
 
 	wsDir := sendResp.Result.Metadata["workspace_dir"].(string)
 	require.True(t, isPathWithinRoot(wsDir, filepath.Join(dataRoot, "sessions")), "workspace dir must be strictly inside /data/sessions: %s", wsDir)
@@ -511,24 +534,69 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusOK, restGet.Code, restGet.Body.String())
 	require.Contains(t, restGet.Body.String(), "Hello from OpenCode!")
 
-	// Canceling an already-completed task must preserve its terminal state.
+	// Canceling an already-completed task must return A2A TASK_NOT_CANCELABLE (HTTP 400).
 	restCancelCompleted := doReq(http.MethodPost, "/v1/tasks/"+taskID+":cancel", a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusOK, restCancelCompleted.Code, restCancelCompleted.Body.String())
-	require.Contains(t, restCancelCompleted.Body.String(), `"state":"completed"`)
+	require.Equal(t, http.StatusBadRequest, restCancelCompleted.Code, restCancelCompleted.Body.String())
+	require.Contains(t, restCancelCompleted.Body.String(), `"TASK_NOT_CANCELABLE"`)
 
 	// Canceling an active working task transitions it to canceled and interrupts OpenCode.
 	srv.state.PutTask(&A2ATask{
 		ID:        "task_working_1",
 		ContextID: "ctx_working",
-		Status:    A2ATaskStatus{State: "working", Timestamp: time.Now().UTC().Format(time.RFC3339Nano)},
+		Status:    A2ATaskStatus{State: A2AStateWorking, Timestamp: formatA2ATimestamp(time.Now())},
 		Metadata:  map[string]any{"session_id": "ses_002"},
 	})
 	restCancel := doReq(http.MethodPost, "/v1/tasks/task_working_1:cancel", a2aKeyPlain, nil, nil)
 	require.Equal(t, http.StatusOK, restCancel.Code, restCancel.Body.String())
-	require.Contains(t, restCancel.Body.String(), `"state":"canceled"`)
+	require.Contains(t, restCancel.Body.String(), `"state":"TASK_STATE_CANCELED"`)
 	mockOC.mu.Lock()
 	require.NotEmpty(t, mockOC.interruptedIDs)
 	mockOC.mu.Unlock()
+
+	// 7b. A2A v1.0 JSON-RPC SendMessage returns wrapped {"task": ...}, plus ListTasks and GetExtendedAgentCard!
+	v1RPCSend := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "v1-req-1",
+		"method":  "SendMessage",
+		"params": map[string]any{
+			"message": map[string]any{
+				"role":      "ROLE_USER",
+				"contextId": "v1-ctx-1",
+				"parts":     []map[string]any{{"text": "Hello v1"}},
+			},
+		},
+	}, nil)
+	require.Equal(t, http.StatusOK, v1RPCSend.Code, v1RPCSend.Body.String())
+	var v1SendResp struct {
+		Result A2AStreamEvent `json:"result"`
+		Error  *jsonRPCError  `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(v1RPCSend.Body.Bytes(), &v1SendResp))
+	require.Nil(t, v1SendResp.Error)
+	require.NotNil(t, v1SendResp.Result.Task)
+	require.Equal(t, A2AStateCompleted, v1SendResp.Result.Task.Status.State)
+	require.Equal(t, "Hello from OpenCode!", v1SendResp.Result.Task.Artifacts[0].Parts[0].TextValue())
+
+	restList := doReq(http.MethodGet, "/v1/tasks?contextId=v1-ctx-1&includeArtifacts=true", a2aKeyPlain, nil, nil)
+	require.Equal(t, http.StatusOK, restList.Code, restList.Body.String())
+	var listResp a2aListTasksResponse
+	require.NoError(t, json.Unmarshal(restList.Body.Bytes(), &listResp))
+	require.Equal(t, 1, listResp.TotalSize)
+	require.Len(t, listResp.Tasks, 1)
+	require.Equal(t, v1SendResp.Result.Task.ID, listResp.Tasks[0].ID)
+
+	extCardREST := doReq(http.MethodGet, "/v1/extendedAgentCard", a2aKeyPlain, nil, nil)
+	require.Equal(t, http.StatusOK, extCardREST.Code, extCardREST.Body.String())
+	require.Contains(t, extCardREST.Body.String(), `"code-audit"`)
+
+	extCardRPC := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "ext-1",
+		"method":  "GetExtendedAgentCard",
+		"params":  map[string]any{},
+	}, nil)
+	require.Equal(t, http.StatusOK, extCardRPC.Code, extCardRPC.Body.String())
+	require.Contains(t, extCardRPC.Body.String(), `"code-audit"`)
 
 	// 8. A2A message/stream (SSE) over live HTTP server.
 	liveShim := httptest.NewServer(handler)
@@ -558,11 +626,11 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(line[5:])), &frame))
 		if frame.Result.ArtifactUpdate != nil && len(frame.Result.ArtifactUpdate.Artifact.Parts) > 0 {
-			if txt := frame.Result.ArtifactUpdate.Artifact.Parts[0].Text; txt != "" {
+			if txt := frame.Result.ArtifactUpdate.Artifact.Parts[0].TextValue(); txt != "" {
 				streamChunks = append(streamChunks, txt)
 			}
 		}
-		if frame.Result.StatusUpdate != nil && frame.Result.StatusUpdate.Final {
+		if frame.Result.StatusUpdate != nil && frame.Result.StatusUpdate.Final != nil && *frame.Result.StatusUpdate.Final {
 			require.Equal(t, "completed", frame.Result.StatusUpdate.Status.State)
 			sawFinal = true
 		}

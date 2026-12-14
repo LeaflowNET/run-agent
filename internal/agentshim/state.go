@@ -191,8 +191,8 @@ func (s *A2AStateStore) CreateTaskIfAbsent(t *A2ATask) (*A2ATask, bool) {
 }
 
 func isTerminalTaskState(state string) bool {
-	switch state {
-	case "completed", "failed", "canceled", "rejected":
+	switch normalizeV1TaskState(state) {
+	case A2AStateCompleted, A2AStateFailed, A2AStateCanceled, A2AStateRejected:
 		return true
 	default:
 		return false
@@ -212,11 +212,86 @@ func (s *A2AStateStore) CancelTask(taskID, nowTS string) (*A2ATask, bool, bool) 
 		return cloneA2ATask(t), false, true
 	}
 	t.Status = A2ATaskStatus{
-		State:     "canceled",
+		State:     A2AStateCanceled,
 		Timestamp: nowTS,
 	}
 	s.persistLocked()
 	return cloneA2ATask(t), true, true
+}
+
+// A2AListTasksFilter specifies optional filters and pagination for ListTasks.
+type A2AListTasksFilter struct {
+	ContextID            string
+	Status               string
+	PageSize             int
+	Offset               int
+	HistoryLength        *int
+	StatusTimestampAfter *time.Time
+	IncludeArtifacts     bool
+}
+
+// ListTasks returns tasks matching filter sorted newest-first along with total matching count.
+func (s *A2AStateStore) ListTasks(filter A2AListTasksFilter) ([]*A2ATask, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	wantStatus := ""
+	if strings.TrimSpace(filter.Status) != "" {
+		wantStatus = normalizeV1TaskState(filter.Status)
+	}
+
+	matched := make([]*A2ATask, 0, len(s.tasks))
+	for _, t := range s.tasks {
+		if filter.ContextID != "" && t.ContextID != filter.ContextID {
+			continue
+		}
+		if wantStatus != "" && normalizeV1TaskState(t.Status.State) != wantStatus {
+			continue
+		}
+		if filter.StatusTimestampAfter != nil {
+			ts, err := time.Parse(time.RFC3339Nano, t.Status.Timestamp)
+			if err != nil || !ts.After(*filter.StatusTimestampAfter) {
+				continue
+			}
+		}
+		matched = append(matched, cloneA2ATask(t))
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Status.Timestamp != matched[j].Status.Timestamp {
+			return matched[i].Status.Timestamp > matched[j].Status.Timestamp
+		}
+		return matched[i].ID > matched[j].ID
+	})
+
+	total := len(matched)
+	pageSize := filter.PageSize
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []*A2ATask{}, total
+	}
+	end := offset + pageSize
+	if end > total {
+		end = total
+	}
+	page := matched[offset:end]
+	for _, t := range page {
+		normalizeTaskV1InPlace(t)
+		applyHistoryLength(t, filter.HistoryLength)
+		if !filter.IncludeArtifacts {
+			t.Artifacts = nil
+		}
+	}
+	return page, total
 }
 
 func cloneA2ATask(t *A2ATask) *A2ATask {
