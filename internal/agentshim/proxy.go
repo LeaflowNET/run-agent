@@ -48,7 +48,13 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subpath := strings.TrimPrefix(r.URL.Path, "/runtime")
+	subpath := r.URL.Path
+	switch {
+	case strings.HasPrefix(subpath, "/opencode"):
+		subpath = strings.TrimPrefix(subpath, "/opencode")
+	default:
+		subpath = strings.TrimPrefix(subpath, "/runtime")
+	}
 	if subpath == "" {
 		subpath = "/"
 	}

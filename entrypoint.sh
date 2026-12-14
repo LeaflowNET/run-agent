@@ -29,10 +29,14 @@ if [ "$(id -u)" -eq 0 ]; then
     "${DATA_ROOT}/.local" \
     "${DATA_ROOT}/.cache" \
     "${DATA_ROOT}/.leaflow" || true
-  if [ -d /etc/leaflow-agent ]; then
-    chown -R 0:0 /etc/leaflow-agent || true
-    chmod 0755 /etc/leaflow-agent || true
-    chmod 0644 /etc/leaflow-agent/* 2>/dev/null || true
+  if [ -d /etc/leaflow-agent ] && [ -w /etc/leaflow-agent ]; then
+    chown 0:0 /etc/leaflow-agent 2>/dev/null || true
+    chmod 0755 /etc/leaflow-agent 2>/dev/null || true
+    for f in /etc/leaflow-agent/*; do
+      [ -e "$f" ] && [ -w "$f" ] || continue
+      chown 0:0 "$f" 2>/dev/null || true
+      chmod 0644 "$f" 2>/dev/null || true
+    done
   fi
 fi
 

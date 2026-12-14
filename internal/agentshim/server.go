@@ -91,8 +91,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/tasks/{task_id}", s.handleA2ARESTGetTask)
 	mux.HandleFunc("POST /v1/tasks/{task_id}", s.handleA2ARESTTaskAction)
 
-	// Authenticated Agent runtime HTTP + SSE passthrough (requires agent:admin scope).
+	// Authenticated OpenCode v2 HTTP + SSE passthrough (requires agent:admin scope).
+	// Exposed under both /runtime/* (control-plane neutral alias) and /opencode/* (direct OpenCode alias).
 	mux.HandleFunc("GET /runtime-guard/reviews", s.handleRuntimeGuardReviews)
+	mux.HandleFunc("/opencode/", s.handleRuntimeProxy)
+	mux.HandleFunc("/opencode", s.handleRuntimeProxy)
 	mux.HandleFunc("/runtime/", s.handleRuntimeProxy)
 	mux.HandleFunc("/runtime", s.handleRuntimeProxy)
 
