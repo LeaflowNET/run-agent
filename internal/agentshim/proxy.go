@@ -17,13 +17,20 @@ import (
 
 const maxInspectedProxyBodyBytes = 2 << 20
 
-var errProxyBodyTooLarge = errors.New("request body exceeds 2 MiB inspection limit")
+var (
+	errProxyBodyTooLarge = errors.New("request body exceeds 2 MiB inspection limit")
+	errProxyInvalidJSON  = errors.New("invalid JSON request body")
+)
 
 var inspectedPathKeys = map[string]struct{}{
 	"directory":   {},
+	"dir":         {},
 	"path":        {},
 	"filepath":    {},
 	"file_path":   {},
+	"file":        {},
+	"subpath":     {},
+	"uri":         {},
 	"cwd":         {},
 	"workdir":     {},
 	"root":        {},
@@ -34,9 +41,9 @@ var inspectedPathKeys = map[string]struct{}{
 	"to":          {},
 }
 
-// handleRuntimeProxy reverse-proxies authenticated `/runtime/*` traffic to the local runtime's
-// `/api/*` HTTP & SSE surface while strictly jailing all requested directories under `/data`
-// and enforcing permissions_mode guardrails on interactive PTY / config mutation endpoints.
+// handleRuntimeProxy reverse-proxies authenticated `/runtime/*` and `/opencode/*` traffic to the
+// local runtime's `/api/*` HTTP & SSE surface while strictly jailing all requested paths under `/data`
+// and enforcing permissions_mode guardrails on interactive PTY, MCP/automation, and config mutation endpoints.
 func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 	st := s.config.State()
 	if st == nil {
@@ -63,7 +70,7 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanSubpath := filepath.Clean(subpath)
 
-	// Block runtime config mutation and (when non-autonomous) interactive PTY/shell endpoints.
+	// 1. Block platform-managed config/credential/automation/MCP mutations and restricted shell/PTY/FS endpoints.
 	if err := enforceRuntimeEndpointPolicy(r.Method, cleanSubpath, st.cfg.PermissionsMode); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": map[string]string{
@@ -74,13 +81,16 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce strict `/data` workspace jail on all headers, query params, and JSON body path fields.
-	if err := validateDirectoryJail(r, st.cfg.DataRootDir, st.cfg.DefaultWorkspaceDir); err != nil {
+	// 2. Enforce strict `/data` workspace jail & policy checks on headers, query params, URL path segments, and JSON bodies.
+	if err := validateDirectoryJail(r, cleanSubpath, st.cfg.PermissionsMode, st.cfg.DataRootDir, st.cfg.DefaultWorkspaceDir); err != nil {
 		status := http.StatusForbidden
 		code := "FORBIDDEN_DIRECTORY"
 		if errors.Is(err, errProxyBodyTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 			code = "PAYLOAD_TOO_LARGE"
+		} else if errors.Is(err, errProxyInvalidJSON) {
+			status = http.StatusBadRequest
+			code = "INVALID_JSON"
 		}
 		writeJSON(w, status, map[string]any{
 			"error": map[string]string{
@@ -112,11 +122,13 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 			outReq.URL.RawQuery = r.URL.RawQuery
 			outReq.Host = target.Host
 
-			// Normalize all external directory headers into a single vetted upstream header.
+			// Normalize all external directory headers into a single vetted canonical upstream header.
 			var chosenDir string
 			for _, hdr := range []string{"X-Agent-Directory", "X-Workspace-Directory", "X-OpenCode-Directory"} {
 				if vals := outReq.Header.Values(hdr); len(vals) > 0 && chosenDir == "" {
-					chosenDir = strings.TrimSpace(vals[0])
+					if decoded, err := decodeAndCanonicalizeDir(vals[0], st.cfg.DefaultWorkspaceDir); err == nil {
+						chosenDir = decoded
+					}
 				}
 				outReq.Header.Del(hdr)
 			}
@@ -140,66 +152,159 @@ func (s *Server) handleRuntimeProxy(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
+func isMutationMethod(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+}
+
 func enforceRuntimeEndpointPolicy(method, cleanSubpath, permissionsMode string) error {
 	low := strings.ToLower(cleanSubpath)
-	// Never allow runtime clients to patch global platform-managed config via proxy.
-	if (method == http.MethodPatch || method == http.MethodPut || method == http.MethodPost || method == http.MethodDelete) &&
-		(low == "/config" || strings.HasPrefix(low, "/config/") || low == "/experimental/config" || strings.HasPrefix(low, "/experimental/config/")) {
-		return fmt.Errorf("runtime configuration must be updated through the control plane API")
+	mutating := isMutationMethod(method)
+
+	// Always block credential reads/writes via proxy (never leak stored provider secrets).
+	if low == "/credential" || strings.HasPrefix(low, "/credential/") ||
+		low == "/experimental/credential" || strings.HasPrefix(low, "/experimental/credential/") {
+		return fmt.Errorf("runtime credential endpoints are managed through the control plane API")
 	}
-	// Block PTY and shell execution endpoints when permissions_mode is restricted.
+
+	// Never allow runtime proxy callers to mutate platform-managed config, MCP servers,
+	// automations, saved permissions, or session shell environments.
+	if mutating {
+		if low == "/config" || strings.HasPrefix(low, "/config/") ||
+			low == "/experimental/config" || strings.HasPrefix(low, "/experimental/config/") ||
+			low == "/mcp" || strings.HasPrefix(low, "/mcp/") ||
+			low == "/experimental/mcp" || strings.HasPrefix(low, "/experimental/mcp/") ||
+			low == "/automation" || strings.HasPrefix(low, "/automation/") ||
+			low == "/experimental/automation" || strings.HasPrefix(low, "/experimental/automation/") ||
+			low == "/permission/saved" || strings.HasPrefix(low, "/permission/saved/") ||
+			strings.HasSuffix(low, "/environment") {
+			return fmt.Errorf("runtime configuration, MCP, automations, and saved permissions must be managed through the control plane API")
+		}
+	}
+
+	// Under restricted permissions modes (supervised / read_only), block ALL interactive shell/PTY/terminal routes.
 	if permissionsMode != "" && permissionsMode != "autonomous" {
 		if low == "/pty" || strings.HasPrefix(low, "/pty/") ||
-			strings.HasPrefix(low, "/experimental/pty") ||
-			strings.HasSuffix(low, "/shell") {
+			low == "/experimental/pty" || strings.HasPrefix(low, "/experimental/pty/") ||
+			low == "/experimental/persistent-pty" || strings.HasPrefix(low, "/experimental/persistent-pty/") ||
+			strings.HasSuffix(low, "/shell") || strings.Contains(low, "/shell/") ||
+			strings.HasSuffix(low, "/terminal") || strings.Contains(low, "/terminal/") {
 			return fmt.Errorf("interactive shell/PTY endpoints are disabled under permissions_mode=%s", permissionsMode)
 		}
 	}
+
+	// Under read_only mode, block direct filesystem mutation endpoints.
+	if permissionsMode == "read_only" && mutating {
+		if strings.HasPrefix(low, "/fs/") || strings.HasPrefix(low, "/experimental/fs/") {
+			return fmt.Errorf("filesystem write endpoints are disabled under permissions_mode=read_only")
+		}
+	}
+
 	return nil
 }
 
-func checkJailedPath(rawVal, dataRoot, defaultWorkspace string) error {
+func isProtectedOpenCodeConfigPath(candidate string) bool {
+	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(candidate)))
+	base := filepath.Base(clean)
+	if base == "opencode.json" || base == "opencode.jsonc" {
+		return true
+	}
+	if strings.Contains(clean, "/.opencode/") || strings.HasSuffix(clean, "/.opencode") {
+		return true
+	}
+	if strings.HasPrefix(clean, "/etc/opencode") || strings.HasPrefix(clean, "/etc/leaflow-agent") {
+		return true
+	}
+	return false
+}
+
+func decodeAndCanonicalizeDir(rawVal, defaultWorkspace string) (string, error) {
 	val := strings.TrimSpace(rawVal)
 	if val == "" {
-		return nil
+		return "", nil
 	}
 	if strings.ContainsRune(val, 0) {
-		return fmt.Errorf("invalid NUL byte in path")
+		return "", fmt.Errorf("invalid NUL byte in path")
 	}
-	// Decode percent-encoding once (and reject double-encoded traversal attempts).
+	low := strings.ToLower(val)
+	// Reject double-encoding (%25), encoded dots (%2e), and backslashes (%5c).
+	// Allow single-encoded %2f because official OpenCode v2 clients send encodeURIComponent(dir).
+	if strings.Contains(low, "%25") || strings.Contains(low, "%2e") || strings.Contains(low, "%5c") {
+		return "", fmt.Errorf("encoded path traversal sequence rejected")
+	}
 	decoded := val
 	if unescaped, err := url.PathUnescape(val); err == nil {
 		decoded = unescaped
 	}
-	if strings.Contains(strings.ToLower(val), "%2e") || strings.Contains(strings.ToLower(val), "%2f") || strings.Contains(strings.ToLower(val), "%5c") {
-		return fmt.Errorf("encoded path traversal sequence rejected")
+	if strings.ContainsRune(decoded, 0) {
+		return "", fmt.Errorf("invalid NUL byte in decoded path")
 	}
 	if strings.HasPrefix(strings.ToLower(decoded), "file://") {
-		if u, err := url.Parse(decoded); err == nil {
-			decoded = u.Path
+		u, err := url.Parse(decoded)
+		if err != nil {
+			return "", fmt.Errorf("invalid file URI %q", rawVal)
 		}
+		decoded = u.Path
 	}
 	candidate := decoded
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(defaultWorkspace, candidate)
 	}
-	if !isPathWithinRoot(candidate, dataRoot) {
+	return resolveCanonicalPath(candidate)
+}
+
+func checkJailedPath(rawVal, dataRoot, defaultWorkspace string, blockProtectedConfig bool) error {
+	val := strings.TrimSpace(rawVal)
+	if val == "" {
+		return nil
+	}
+	// Allow non-file URIs such as data: or media: on prompt attachments (`files[].uri`).
+	low := strings.ToLower(val)
+	if strings.HasPrefix(low, "data:") || strings.HasPrefix(low, "media:") ||
+		strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		return nil
+	}
+	canonical, err := decodeAndCanonicalizeDir(val, defaultWorkspace)
+	if err != nil {
+		return err
+	}
+	if !isPathWithinRoot(canonical, dataRoot) {
 		return fmt.Errorf("requested path %q must be inside %s", rawVal, dataRoot)
+	}
+	if blockProtectedConfig && isProtectedOpenCodeConfigPath(canonical) {
+		return fmt.Errorf("modifying runtime config file %q is not permitted", rawVal)
 	}
 	return nil
 }
 
-func validateDirectoryJail(r *http.Request, dataRoot, defaultWorkspace string) error {
+func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataRoot, defaultWorkspace string) error {
+	lowPath := strings.ToLower(cleanSubpath)
+	mutating := isMutationMethod(r.Method)
+	isFSWrite := mutating && (strings.HasPrefix(lowPath, "/fs/") || strings.HasPrefix(lowPath, "/experimental/fs/"))
+	isSessionMutation := mutating && (lowPath == "/session" || strings.HasPrefix(lowPath, "/session/")) &&
+		permissionsMode != "" && permissionsMode != "autonomous"
+
 	// 1. Validate EVERY value of all directory headers (prevents multi-header smuggling).
 	for _, hdr := range []string{"X-Agent-Directory", "X-Workspace-Directory", "X-OpenCode-Directory"} {
 		for _, dir := range r.Header.Values(hdr) {
-			if err := checkJailedPath(dir, dataRoot, defaultWorkspace); err != nil {
+			if err := checkJailedPath(dir, dataRoot, defaultWorkspace, false); err != nil {
 				return err
 			}
 		}
 	}
 
-	// 2. Validate ALL path/directory query parameters (both absolute and relative).
+	// 2. Validate path-encoded segments on `/fs/read/*` and `/experimental/fs/*`.
+	for _, prefix := range []string{"/fs/read/", "/experimental/fs/read/"} {
+		if strings.HasPrefix(lowPath, prefix) {
+			seg := cleanSubpath[len(prefix):]
+			if seg != "" {
+				if err := checkJailedPath("/"+strings.TrimLeft(seg, "/"), dataRoot, defaultWorkspace, false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// 3. Validate ALL path/directory query parameters (both absolute and relative).
 	q := r.URL.Query()
 	for k, vals := range q {
 		lk := strings.ToLower(strings.TrimSpace(k))
@@ -208,16 +313,17 @@ func validateDirectoryJail(r *http.Request, dataRoot, defaultWorkspace string) e
 			continue
 		}
 		for _, val := range vals {
-			if err := checkJailedPath(val, dataRoot, defaultWorkspace); err != nil {
+			if err := checkJailedPath(val, dataRoot, defaultWorkspace, isFSWrite); err != nil {
 				return err
 			}
 		}
 	}
 
-	// 3. Fail-closed recursive JSON inspection across all methods that carry a body.
+	// 4. Fail-closed recursive JSON inspection across all methods that carry a body.
 	if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
-		if ct == "" || strings.Contains(ct, "json") {
+		isJSON := ct == "" || strings.Contains(ct, "json")
+		if isJSON {
 			raw, err := io.ReadAll(io.LimitReader(r.Body, maxInspectedProxyBodyBytes+1))
 			if err != nil {
 				return fmt.Errorf("read request body: %w", err)
@@ -229,10 +335,21 @@ func validateDirectoryJail(r *http.Request, dataRoot, defaultWorkspace string) e
 			r.ContentLength = int64(len(raw))
 			if len(bytes.TrimSpace(raw)) > 0 {
 				var parsed any
-				if json.Unmarshal(raw, &parsed) == nil {
-					if err := walkAndValidateJSONPaths(parsed, dataRoot, defaultWorkspace); err != nil {
-						return err
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					if strings.Contains(ct, "json") {
+						return fmt.Errorf("%w: %v", errProxyInvalidJSON, err)
 					}
+					return nil
+				}
+				if isSessionMutation {
+					if m, ok := parsed.(map[string]any); ok {
+						if _, hasPerms := m["permissions"]; hasPerms {
+							return fmt.Errorf("overriding session permissions via runtime proxy is forbidden under permissions_mode=%s", permissionsMode)
+						}
+					}
+				}
+				if err := walkAndValidateJSONPaths(parsed, dataRoot, defaultWorkspace, isFSWrite); err != nil {
+					return err
 				}
 			}
 		}
@@ -241,26 +358,26 @@ func validateDirectoryJail(r *http.Request, dataRoot, defaultWorkspace string) e
 	return nil
 }
 
-func walkAndValidateJSONPaths(node any, dataRoot, defaultWorkspace string) error {
+func walkAndValidateJSONPaths(node any, dataRoot, defaultWorkspace string, blockProtectedConfig bool) error {
 	switch v := node.(type) {
 	case map[string]any:
 		for k, val := range v {
 			lk := strings.ToLower(strings.TrimSpace(k))
 			if strVal, ok := val.(string); ok {
 				if _, isPathKey := inspectedPathKeys[lk]; isPathKey {
-					if err := checkJailedPath(strVal, dataRoot, defaultWorkspace); err != nil {
+					if err := checkJailedPath(strVal, dataRoot, defaultWorkspace, blockProtectedConfig); err != nil {
 						return err
 					}
 				}
 			} else {
-				if err := walkAndValidateJSONPaths(val, dataRoot, defaultWorkspace); err != nil {
+				if err := walkAndValidateJSONPaths(val, dataRoot, defaultWorkspace, blockProtectedConfig); err != nil {
 					return err
 				}
 			}
 		}
 	case []any:
 		for _, item := range v {
-			if err := walkAndValidateJSONPaths(item, dataRoot, defaultWorkspace); err != nil {
+			if err := walkAndValidateJSONPaths(item, dataRoot, defaultWorkspace, blockProtectedConfig); err != nil {
 				return err
 			}
 		}

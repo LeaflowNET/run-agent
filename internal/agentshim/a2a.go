@@ -539,8 +539,6 @@ func (s *Server) initTask(cfg agentspec.ShimConfig, params a2aSendParams) (*A2AT
 	taskID := strings.TrimSpace(msg.TaskID)
 	if taskID == "" {
 		taskID = "task_" + uuid.Must(uuid.NewV7()).String()
-	} else if existing, exists := s.state.GetTask(taskID); exists {
-		return nil, A2AMessage{}, fmt.Errorf("task id %q already exists (context=%s)", taskID, existing.ContextID)
 	}
 	msg.TaskID = taskID
 
@@ -557,6 +555,9 @@ func (s *Server) initTask(cfg agentspec.ShimConfig, params a2aSendParams) (*A2AT
 			"agent_id": cfg.AgentID,
 		},
 	}
+	if existing, inserted := s.state.CreateTaskIfAbsent(task); !inserted {
+		return nil, A2AMessage{}, fmt.Errorf("task id %q already exists (context=%s)", taskID, existing.ContextID)
+	}
 	return task, msg, nil
 }
 
@@ -565,11 +566,16 @@ func (s *Server) executeA2ASend(ctx context.Context, cfg agentspec.ShimConfig, p
 	if err != nil {
 		return nil, err
 	}
-	unlock := s.lockContext(task.ContextID)
+	unlock, lockErr := s.lockContext(ctx, task.ContextID)
+	if lockErr != nil {
+		s.finalizeTask(task, "canceled", "", "request canceled while waiting for context lock")
+		return nil, lockErr
+	}
 	defer unlock()
 
 	binding, err := s.ensureContextSession(ctx, cfg, task.ContextID)
 	if err != nil {
+		s.finalizeTask(task, "failed", "", err.Error())
 		return nil, err
 	}
 	task.Metadata["session_id"] = binding.SessionID
@@ -577,6 +583,7 @@ func (s *Server) executeA2ASend(ctx context.Context, cfg agentspec.ShimConfig, p
 
 	promptText, files, err := prepareInboundPrompt(cfg, binding.Directory, msg)
 	if err != nil {
+		s.finalizeTask(task, "failed", "", err.Error())
 		return nil, err
 	}
 	s.state.PutTask(task)
@@ -586,6 +593,13 @@ func (s *Server) executeA2ASend(ctx context.Context, cfg agentspec.ShimConfig, p
 		return task, nil
 	}
 	if err := s.opencode.WaitSession(ctx, binding.SessionID); err != nil {
+		if ctx.Err() != nil {
+			intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = s.opencode.InterruptSession(intCtx, binding.SessionID)
+			cancel()
+			s.finalizeTask(task, "canceled", "", "request canceled by caller")
+			return task, nil
+		}
 		s.finalizeTask(task, "failed", "", err.Error())
 		return task, nil
 	}
@@ -634,7 +648,16 @@ func (s *Server) executeA2AStream(
 		}
 		return
 	}
-	unlock := s.lockContext(task.ContextID)
+	unlock, lockErr := s.lockContext(r.Context(), task.ContextID)
+	if lockErr != nil {
+		s.finalizeTask(task, "canceled", "", "request canceled while waiting for context lock")
+		if wrapJSONRPC {
+			writeRPCError(w, rpcID, -32000, lockErr.Error())
+		} else {
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": lockErr.Error()})
+		}
+		return
+	}
 	defer unlock()
 
 	binding, err := s.ensureContextSession(r.Context(), cfg, task.ContextID)
@@ -937,13 +960,17 @@ func (s *Server) finalizeTask(task *A2ATask, state, replyText, errMsg string) {
 }
 
 func (s *Server) cancelA2ATask(ctx context.Context, taskID string) (*A2ATask, error) {
-	task, ok := s.state.GetTask(taskID)
-	if !ok {
+	nowTS := s.now().UTC().Format(time.RFC3339Nano)
+	task, transitioned, exists := s.state.CancelTask(taskID, nowTS)
+	if !exists {
 		return nil, fmt.Errorf("task not found")
+	}
+	if !transitioned {
+		// Task was already in a terminal state (completed/failed/canceled); return it untouched.
+		return task, nil
 	}
 	if sessID, ok := task.Metadata["session_id"].(string); ok && sessID != "" {
 		_, _ = s.opencode.InterruptSession(ctx, sessID)
 	}
-	s.finalizeTask(task, "canceled", "", "Task canceled by caller")
 	return task, nil
 }

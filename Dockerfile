@@ -30,6 +30,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_MODELS_FETCH=1 \
     OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
+    OPENCODE_DISABLE_PROJECT_CONFIG=1 \
     LEAFLOW_AGENT_LISTEN_ADDR=:8080 \
     LEAFLOW_AGENT_SHIM_CONFIG=/etc/leaflow-agent/shim.json \
     LEAFLOW_OPENCODE_URL=http://127.0.0.1:4096
@@ -54,14 +55,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -f /usr/local/lib/node_modules/@opencode/cli/bin/.opencode \
              /usr/local/lib/node_modules/@opencode/cli/bin/.opencode2 \
     && npm cache clean --force \
-    && (id -u agent >/dev/null 2>&1 || useradd -m -u 10001 -s /bin/bash -d /data agent)
+    && (id -u agent >/dev/null 2>&1 || useradd -m -u 10001 -s /bin/bash -d /data agent) \
+    && (id -u shim >/dev/null 2>&1 || useradd -M -u 10002 -g 10001 -s /usr/sbin/nologin shim)
 
 COPY --from=shim-builder /out/leaflow-agent-shim /usr/local/bin/leaflow-agent-shim
 COPY entrypoint.sh /usr/local/bin/leaflow-agent-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-entrypoint.sh
 
-RUN mkdir -p /data/workspace /data/sessions /data/projects /data/memory /data/.leaflow /etc/leaflow-agent \
-    && chown -R 10001:10001 /data
+RUN mkdir -p /data/workspace /data/sessions /data/.leaflow /etc/leaflow-agent /etc/opencode \
+    && chown -R 10001:10001 /data \
+    && chown 10002:10001 /data/.leaflow \
+    && chmod 0750 /data/.leaflow \
+    && chmod 0775 /data/sessions
 
 WORKDIR /data/workspace
 EXPOSE 8080

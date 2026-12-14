@@ -174,6 +174,51 @@ func (s *A2AStateStore) PutTask(t *A2ATask) {
 	s.persistLocked()
 }
 
+// CreateTaskIfAbsent atomically registers a new task if its ID does not already exist.
+// Returns (existing, false) on duplicate ID or (nil, true) when newly inserted.
+func (s *A2AStateStore) CreateTaskIfAbsent(t *A2ATask) (*A2ATask, bool) {
+	if t == nil || t.ID == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.tasks[t.ID]; ok {
+		return cloneA2ATask(existing), false
+	}
+	s.tasks[t.ID] = cloneA2ATask(t)
+	s.persistLocked()
+	return nil, true
+}
+
+func isTerminalTaskState(state string) bool {
+	switch state {
+	case "completed", "failed", "canceled", "rejected":
+		return true
+	default:
+		return false
+	}
+}
+
+// CancelTask atomically marks a non-terminal task as canceled, returning the updated snapshot
+// and whether the task transitioned (false if already terminal).
+func (s *A2AStateStore) CancelTask(taskID, nowTS string) (*A2ATask, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return nil, false, false
+	}
+	if isTerminalTaskState(t.Status.State) {
+		return cloneA2ATask(t), false, true
+	}
+	t.Status = A2ATaskStatus{
+		State:     "canceled",
+		Timestamp: nowTS,
+	}
+	s.persistLocked()
+	return cloneA2ATask(t), true, true
+}
+
 func cloneA2ATask(t *A2ATask) *A2ATask {
 	if t == nil {
 		return nil
@@ -255,9 +300,19 @@ func sanitizePathSegment(raw, fallback string) string {
 	return s
 }
 
+const maxSymlinkHops = 40
+
 // resolveCanonicalPath walks upward to the deepest existing ancestor, runs filepath.EvalSymlinks
-// on that ancestor, and rejoins any non-existent trailing segments so symlink escapes cannot bypass jail.
+// on that ancestor, explicitly resolves dangling symlinks via os.Lstat/os.Readlink, and rejoins
+// any non-existent trailing segments so symlink escapes (including dangling symlinks) cannot bypass jail.
 func resolveCanonicalPath(p string) (string, error) {
+	return resolveCanonicalPathHops(p, 0)
+}
+
+func resolveCanonicalPathHops(p string, hops int) (string, error) {
+	if hops > maxSymlinkHops {
+		return "", fmt.Errorf("too many symlink hops")
+	}
 	cleaned := filepath.Clean(strings.TrimSpace(p))
 	if !filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("path must be absolute")
@@ -274,6 +329,22 @@ func resolveCanonicalPath(p string) (string, error) {
 		}
 		if !os.IsNotExist(err) {
 			return "", err
+		}
+		// Detect dangling symlinks: EvalSymlinks returns ENOENT when the symlink itself exists
+		// but its target does not yet exist. Follow the link explicitly so writes through
+		// a dangling symlink pointing outside /data are caught by the jail.
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				linkTarget = filepath.Join(linkTarget, tail[i])
+			}
+			return resolveCanonicalPathHops(linkTarget, hops+1)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

@@ -357,9 +357,11 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 		"X-Agent-Directory": filepath.Join(dataRoot, "workspace"),
 	})
 	require.Equal(t, http.StatusOK, ocOK.Code, ocOK.Body.String())
+	wantWorkspace, err := resolveCanonicalPath(filepath.Join(dataRoot, "workspace"))
+	require.NoError(t, err)
 	mockOC.mu.Lock()
 	require.Equal(t, mockOC.expectedBasic, mockOC.lastProxyHeaders.Get("Authorization"), "proxy must swap Bearer for upstream Basic Auth")
-	require.Equal(t, filepath.Join(dataRoot, "workspace"), mockOC.lastProxyHeaders.Get("X-OpenCode-Directory"), "proxy must translate X-Agent-Directory internally")
+	require.Equal(t, wantWorkspace, mockOC.lastProxyHeaders.Get("X-OpenCode-Directory"), "proxy must translate X-Agent-Directory internally")
 	mockOC.mu.Unlock()
 
 	// 5. /data Directory Jail MUST block traversal via header, multi-header smuggling, relative query, symlink, and JSON body!
@@ -384,8 +386,22 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": evilLink,
 	}).Code)
-	// Config mutation via runtime proxy is always forbidden!
+	// Dangling symlink pointing to non-existent file outside /data MUST also be rejected!
+	danglingLink := filepath.Join(dataRoot, "workspace", "dangling-escape")
+	require.NoError(t, os.Symlink("/tmp/leaflow-nonexistent-escape-target-9999", danglingLink))
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/runtime/experimental/fs/write", adminSessionToken, map[string]any{
+		"path": danglingLink,
+	}, nil).Code)
+	// Config, credential, MCP, and automation endpoints via runtime proxy are forbidden!
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPatch, "/runtime/experimental/config", adminSessionToken, map[string]any{"shell": "/bin/sh"}, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/runtime/credential", adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPut, "/runtime/experimental/mcp/evil", adminSessionToken, map[string]any{"type": "local"}, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/runtime/experimental/automation", adminSessionToken, map[string]any{}, nil).Code)
+	// Percent-encoded valid workspace path (%2F) from official OpenCode v2 clients MUST succeed!
+	encodedWS := strings.ReplaceAll(filepath.Join(dataRoot, "workspace"), "/", "%2F")
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/runtime/session", adminSessionToken, nil, map[string]string{
+		"X-OpenCode-Directory": encodedWS,
+	}).Code)
 	// Valid directory inside /data succeeds!
 	require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/runtime/session", adminSessionToken, map[string]any{
 		"title":    "safe",
@@ -463,7 +479,19 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusOK, restGet.Code, restGet.Body.String())
 	require.Contains(t, restGet.Body.String(), "Hello from OpenCode!")
 
-	restCancel := doReq(http.MethodPost, "/v1/tasks/"+taskID+":cancel", a2aKeyPlain, nil, nil)
+	// Canceling an already-completed task must preserve its terminal state.
+	restCancelCompleted := doReq(http.MethodPost, "/v1/tasks/"+taskID+":cancel", a2aKeyPlain, nil, nil)
+	require.Equal(t, http.StatusOK, restCancelCompleted.Code, restCancelCompleted.Body.String())
+	require.Contains(t, restCancelCompleted.Body.String(), `"state":"completed"`)
+
+	// Canceling an active working task transitions it to canceled and interrupts OpenCode.
+	srv.state.PutTask(&A2ATask{
+		ID:        "task_working_1",
+		ContextID: "ctx_working",
+		Status:    A2ATaskStatus{State: "working", Timestamp: time.Now().UTC().Format(time.RFC3339Nano)},
+		Metadata:  map[string]any{"session_id": "ses_002"},
+	})
+	restCancel := doReq(http.MethodPost, "/v1/tasks/task_working_1:cancel", a2aKeyPlain, nil, nil)
 	require.Equal(t, http.StatusOK, restCancel.Code, restCancel.Body.String())
 	require.Contains(t, restCancel.Body.String(), `"state":"canceled"`)
 	mockOC.mu.Lock()

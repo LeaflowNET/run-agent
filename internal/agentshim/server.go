@@ -1,6 +1,7 @@
 package agentshim
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,11 @@ type ServerOptions struct {
 	Clock     func() time.Time
 }
 
+type ctxLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
 // Server serves A2A v1.0, OpenCode v2 reverse proxy, Auto-Review audit endpoint, and /healthz on :8080 inside the Agent container.
 type Server struct {
 	config     *ConfigReloader
@@ -28,7 +34,7 @@ type Server struct {
 	logger     *slog.Logger
 	clock      func() time.Time
 	ctxLocksMu sync.Mutex
-	ctxLocks   map[string]*sync.Mutex
+	ctxLocks   map[string]*ctxLockEntry
 }
 
 func NewServer(opts ServerOptions) *Server {
@@ -51,7 +57,7 @@ func NewServer(opts ServerOptions) *Server {
 		state:    NewA2AStateStore(statePath),
 		logger:   logger,
 		clock:    opts.Clock,
-		ctxLocks: make(map[string]*sync.Mutex),
+		ctxLocks: make(map[string]*ctxLockEntry),
 	}
 }
 
@@ -60,16 +66,37 @@ func (s *Server) Reviewer() *AutoReviewer {
 	return s.reviewer
 }
 
-func (s *Server) lockContext(contextID string) func() {
+// lockContext acquires a per-contextId mutual exclusion semaphore respecting ctx cancellation
+// and automatically evicts idle entries when no waiters remain (preventing unbounded map growth).
+func (s *Server) lockContext(ctx context.Context, contextID string) (func(), error) {
 	s.ctxLocksMu.Lock()
-	mu, ok := s.ctxLocks[contextID]
+	entry, ok := s.ctxLocks[contextID]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.ctxLocks[contextID] = mu
+		entry = &ctxLockEntry{sem: make(chan struct{}, 1)}
+		s.ctxLocks[contextID] = entry
 	}
+	entry.refs++
 	s.ctxLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	releaseRef := func() {
+		s.ctxLocksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && s.ctxLocks[contextID] == entry {
+			delete(s.ctxLocks, contextID)
+		}
+		s.ctxLocksMu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
 }
 
 func (s *Server) Routes() http.Handler {
