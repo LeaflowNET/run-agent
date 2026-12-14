@@ -3,6 +3,7 @@ package agentshim
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,42 +20,56 @@ import (
 )
 
 const (
-	DefaultBaseOpenCodeConfigPath    = "/etc/leaflow-agent/opencode.json"
-	DefaultManagedOpenCodeConfigPath = "/etc/opencode/opencode.json"
-	DefaultModelSyncInterval         = 10 * time.Minute
-	maxModelsCatalogResponseBytes    = 4 << 20
+	DefaultBaseOpenCodeConfigPath     = "/etc/leaflow-agent/opencode.json"
+	DefaultOverrideOpenCodeConfigPath = "/etc/opencode/.base-override.json"
+	DefaultManagedOpenCodeConfigPath  = "/etc/opencode/opencode.json"
+	DefaultModelSyncInterval          = 10 * time.Minute
+	DefaultConfigWatchInterval        = 1 * time.Second
+	maxModelsCatalogResponseBytes     = 4 << 20
 )
 
 // ModelSyncOptions configures dynamic model discovery from configured OpenAI/Canopy gateways
-// into OpenCode v2's managed system config (/etc/opencode/opencode.json).
+// and live hot-reload merging into OpenCode v2's managed system config (/etc/opencode/opencode.json).
 type ModelSyncOptions struct {
-	BaseConfigPath    string
-	ManagedConfigPath string
-	HTTPClient        *http.Client
-	EnvLookup         func(string) string
-	Logger            *slog.Logger
-	Interval          time.Duration
+	BaseConfigPath     string
+	OverrideConfigPath string
+	ManagedConfigPath  string
+	HTTPClient         *http.Client
+	EnvLookup          func(string) string
+	Logger             *slog.Logger
+	Interval           time.Duration
+	WatchInterval      time.Duration
 }
 
-// ModelSyncer merges the read-only control-plane base OpenCode config with dynamically discovered
-// models from configured custom/Canopy `/v1/models` endpoints and atomically writes the result
-// to `/etc/opencode/opencode.json` (which OpenCode v2 watches and hot-reloads automatically).
+// ModelSyncer merges the read-only control-plane base OpenCode config (or hot-pushed writable
+// override `/etc/opencode/.base-override.json`) with dynamically discovered models from
+// configured custom/Canopy `/v1/models` endpoints and atomically writes `/etc/opencode/opencode.json`
+// (which OpenCode v2 watches and hot-reloads automatically for both models and MCP servers).
 type ModelSyncer struct {
-	basePath    string
-	managedPath string
-	httpClient  *http.Client
-	envLookup   func(string) string
-	logger      *slog.Logger
-	interval    time.Duration
+	basePath      string
+	overridePath  string
+	managedPath   string
+	httpClient    *http.Client
+	envLookup     func(string) string
+	logger        *slog.Logger
+	interval      time.Duration
+	watchInterval time.Duration
 
-	mu          sync.Mutex
-	lastWritten []byte
+	mu           sync.Mutex
+	lastWritten  []byte
+	lastBasePath string
+	lastBaseHash [32]byte
+	cachedModels map[string]map[string]any // key: providerID + "|" + baseURL
 }
 
 func NewModelSyncer(opts ModelSyncOptions) *ModelSyncer {
 	basePath := strings.TrimSpace(opts.BaseConfigPath)
 	if basePath == "" {
 		basePath = DefaultBaseOpenCodeConfigPath
+	}
+	overridePath := strings.TrimSpace(opts.OverrideConfigPath)
+	if overridePath == "" && basePath == DefaultBaseOpenCodeConfigPath {
+		overridePath = DefaultOverrideOpenCodeConfigPath
 	}
 	managedPath := strings.TrimSpace(opts.ManagedConfigPath)
 	if managedPath == "" {
@@ -76,13 +91,20 @@ func NewModelSyncer(opts ModelSyncOptions) *ModelSyncer {
 	if interval <= 0 {
 		interval = DefaultModelSyncInterval
 	}
+	watchInterval := opts.WatchInterval
+	if watchInterval <= 0 {
+		watchInterval = DefaultConfigWatchInterval
+	}
 	return &ModelSyncer{
-		basePath:    basePath,
-		managedPath: managedPath,
-		httpClient:  client,
-		envLookup:   envLookup,
-		logger:      logger,
-		interval:    interval,
+		basePath:      basePath,
+		overridePath:  overridePath,
+		managedPath:   managedPath,
+		httpClient:    client,
+		envLookup:     envLookup,
+		logger:        logger,
+		interval:      interval,
+		watchInterval: watchInterval,
+		cachedModels:  make(map[string]map[string]any),
 	}
 }
 
@@ -110,21 +132,43 @@ type discoveredModelItem struct {
 	Capabilities       *discoveredModelCapabilities `json:"capabilities"`
 }
 
-// SyncOnce runs one pass of dynamic model discovery and atomically updates ManagedConfigPath
-// when changes are detected. Returns discoveredCount (total models injected across providers).
+func (m *ModelSyncer) activeBasePath() string {
+	if m.overridePath != "" {
+		if _, err := os.Stat(m.overridePath); err == nil {
+			return m.overridePath
+		}
+	}
+	return m.basePath
+}
+
+// SyncOnce fetches live model catalogs from configured providers, merges with the active base config
+// (preferring hot-pushed `.base-override.json` over read-only MountFile), and atomically writes ManagedConfigPath.
 func (m *ModelSyncer) SyncOnce(ctx context.Context) (int, error) {
-	baseBytes, err := os.ReadFile(m.basePath)
+	return m.sync(ctx, true)
+}
+
+// ApplyBaseConfigUpdate re-merges a newly hot-pushed base config (e.g. persistent MCP changes)
+// using cached discovered models when provider baseURLs have not changed, so MCP hot-reload
+// takes effect within <1s with zero redundant network latency.
+func (m *ModelSyncer) ApplyBaseConfigUpdate(ctx context.Context) (int, error) {
+	return m.sync(ctx, false)
+}
+
+func (m *ModelSyncer) sync(ctx context.Context, forceFetch bool) (int, error) {
+	srcPath := m.activeBasePath()
+	baseBytes, err := os.ReadFile(srcPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// Legacy pods may mount /etc/opencode/opencode.json directly without a separate base file.
 			return 0, nil
 		}
-		return 0, fmt.Errorf("read base opencode config %s: %w", m.basePath, err)
+		return 0, fmt.Errorf("read base opencode config %s: %w", srcPath, err)
 	}
+	baseHash := sha256.Sum256(baseBytes)
 
 	var cfg map[string]any
 	if err := json.Unmarshal(baseBytes, &cfg); err != nil {
-		return 0, fmt.Errorf("parse base opencode config: %w", err)
+		return 0, fmt.Errorf("parse base opencode config %s: %w", srcPath, err)
 	}
 
 	totalDiscovered := 0
@@ -144,18 +188,38 @@ func (m *ModelSyncer) SyncOnce(ctx context.Context) (int, error) {
 			if baseURL == "" {
 				continue
 			}
-			apiKey := m.resolveProviderAPIKey(providerID, provMap)
-			items, err := m.fetchModels(ctx, providerID, baseURL, apiKey)
-			if err != nil {
-				m.logger.Warn("model catalog sync failed for provider",
-					"provider", providerID,
-					"base_url", baseURL,
-					"err", err,
-				)
-				fetchErr = err
-				continue
+			cacheKey := strings.ToLower(strings.TrimSpace(providerID)) + "|" + baseURL
+			var discovered map[string]any
+			if !forceFetch {
+				m.mu.Lock()
+				if cached, ok := m.cachedModels[cacheKey]; ok && len(cached) > 0 {
+					discovered = cached
+				}
+				m.mu.Unlock()
 			}
-			discovered := buildOpenCodeModelsMap(providerID, items)
+			if discovered == nil {
+				apiKey := m.resolveProviderAPIKey(providerID, provMap)
+				items, err := m.fetchModels(ctx, providerID, baseURL, apiKey)
+				if err != nil {
+					m.logger.Warn("model catalog sync failed for provider",
+						"provider", providerID,
+						"base_url", baseURL,
+						"err", err,
+					)
+					fetchErr = err
+					// Keep previous cached models if we have them so a transient outage never empties the picker.
+					m.mu.Lock()
+					discovered = m.cachedModels[cacheKey]
+					m.mu.Unlock()
+				} else {
+					discovered = buildOpenCodeModelsMap(providerID, items)
+					if len(discovered) > 0 {
+						m.mu.Lock()
+						m.cachedModels[cacheKey] = discovered
+						m.mu.Unlock()
+					}
+				}
+			}
 			if len(discovered) == 0 {
 				continue
 			}
@@ -171,11 +235,18 @@ func (m *ModelSyncer) SyncOnce(ctx context.Context) (int, error) {
 	}
 	rendered = append(rendered, '\n')
 
-	if err := m.writeIfChanged(rendered); err != nil {
+	changed, err := m.writeIfChanged(rendered)
+	if err != nil {
 		return totalDiscovered, err
 	}
-	if totalDiscovered > 0 {
-		m.logger.Info("synced dynamic model catalog into managed opencode config",
+	m.mu.Lock()
+	m.lastBasePath = srcPath
+	m.lastBaseHash = baseHash
+	m.mu.Unlock()
+
+	if changed {
+		m.logger.Info("updated managed opencode config",
+			"source_path", srcPath,
 			"managed_path", m.managedPath,
 			"discovered_models", totalDiscovered,
 		)
@@ -183,75 +254,95 @@ func (m *ModelSyncer) SyncOnce(ctx context.Context) (int, error) {
 	return totalDiscovered, fetchErr
 }
 
-// Run continuously refreshes the managed OpenCode model catalog in the background.
-// If the initial discovery fails (e.g. transient network error), it retries sooner (30s)
-// before settling into the regular refresh interval (default 10m).
+// Run continuously watches hot-pushed base config overrides (1s poll for instant MCP hot-reload)
+// and periodically refreshes dynamic provider model catalogs (default 10m).
 func (m *ModelSyncer) Run(ctx context.Context) {
 	if m == nil {
 		return
 	}
-	nextWait := m.interval
+	nextModelSync := m.interval
 	if count, err := m.SyncOnce(ctx); err != nil && count == 0 {
-		nextWait = 30 * time.Second
+		nextModelSync = 30 * time.Second
 	}
+	modelTimer := time.NewTimer(nextModelSync)
+	defer modelTimer.Stop()
+
+	watchTicker := time.NewTicker(m.watchInterval)
+	defer watchTicker.Stop()
+
 	for {
-		timer := time.NewTimer(nextWait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
-		case <-timer.C:
+		case <-watchTicker.C:
+			srcPath := m.activeBasePath()
+			raw, err := os.ReadFile(srcPath)
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(raw)
+			m.mu.Lock()
+			changed := srcPath != m.lastBasePath || sum != m.lastBaseHash
+			m.mu.Unlock()
+			if !changed {
+				continue
+			}
+			if _, err := m.ApplyBaseConfigUpdate(ctx); err != nil {
+				m.logger.Warn("hot-reload of managed opencode config failed (keeping previous config)", "path", srcPath, "err", err)
+			}
+		case <-modelTimer.C:
 			count, err := m.SyncOnce(ctx)
 			if err != nil && count == 0 {
-				nextWait = min(nextWait*2, m.interval)
+				nextModelSync = min(nextModelSync*2, m.interval)
 			} else {
-				nextWait = m.interval
+				nextModelSync = m.interval
 			}
+			modelTimer.Reset(nextModelSync)
 		}
 	}
 }
 
-func (m *ModelSyncer) writeIfChanged(content []byte) error {
+func (m *ModelSyncer) writeIfChanged(content []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if len(m.lastWritten) > 0 && bytes.Equal(m.lastWritten, content) {
-		return nil
+		return false, nil
 	}
 	if existing, err := os.ReadFile(m.managedPath); err == nil && bytes.Equal(existing, content) {
 		m.lastWritten = slices.Clone(content)
-		return nil
+		return false, nil
 	}
 
 	dir := filepath.Dir(m.managedPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("ensure managed opencode dir %s: %w", dir, err)
+		return false, fmt.Errorf("ensure managed opencode dir %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".opencode.json.*")
 	if err != nil {
-		return fmt.Errorf("create temp managed opencode config: %w", err)
+		return false, fmt.Errorf("create temp managed opencode config: %w", err)
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(content); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("write temp managed opencode config: %w", err)
+		return false, fmt.Errorf("write temp managed opencode config: %w", err)
 	}
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("chmod temp managed opencode config: %w", err)
+		return false, fmt.Errorf("chmod temp managed opencode config: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temp managed opencode config: %w", err)
+		return false, fmt.Errorf("close temp managed opencode config: %w", err)
 	}
 	if err := os.Rename(tmpName, m.managedPath); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("rename managed opencode config: %w", err)
+		return false, fmt.Errorf("rename managed opencode config: %w", err)
 	}
 	m.lastWritten = slices.Clone(content)
-	return nil
+	return true, nil
 }
 
 func shouldDiscoverProviderModels(providerID string, prov map[string]any) bool {

@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	DefaultShimConfigPath  = "/etc/leaflow-agent/shim.json"
-	DefaultDataRootDir     = "/data"
-	DefaultWorkspaceDir    = "/data/workspace"
-	DefaultSessionsRootDir = "/data/sessions"
+	DefaultShimConfigPath   = "/etc/leaflow-agent/shim.json"
+	DefaultShimOverridePath = "/etc/opencode/.shim-override.json"
+	DefaultDataRootDir      = "/data"
+	DefaultWorkspaceDir     = "/data/workspace"
+	DefaultSessionsRootDir  = "/data/sessions"
 )
 
 type parsedAPIKey struct {
@@ -52,11 +53,13 @@ type loadedState struct {
 // ConfigReloader watches /etc/leaflow-agent/shim.json and atomically swaps active API keys,
 // session-token verification public key, and AgentCard metadata without restarting the process.
 type ConfigReloader struct {
-	path   string
-	logger *slog.Logger
-	state  atomic.Pointer[loadedState]
+	path         string
+	overridePath string
+	logger       *slog.Logger
+	state        atomic.Pointer[loadedState]
 
 	mu        sync.Mutex
+	lastPath  string
 	lastMtime time.Time
 	lastSize  int64
 	lastHash  [32]byte
@@ -66,17 +69,31 @@ func NewConfigReloader(path string, logger *slog.Logger) (*ConfigReloader, error
 	if strings.TrimSpace(path) == "" {
 		path = DefaultShimConfigPath
 	}
+	overridePath := strings.TrimSpace(os.Getenv("LEAFLOW_AGENT_SHIM_OVERRIDE"))
+	if overridePath == "" && path == DefaultShimConfigPath {
+		overridePath = DefaultShimOverridePath
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 	r := &ConfigReloader{
-		path:   path,
-		logger: logger,
+		path:         path,
+		overridePath: overridePath,
+		logger:       logger,
 	}
 	if err := r.Reload(); err != nil {
 		return nil, err
 	}
 	return r, nil
+}
+
+func (r *ConfigReloader) activePath() string {
+	if r.overridePath != "" {
+		if _, err := os.Stat(r.overridePath); err == nil {
+			return r.overridePath
+		}
+	}
+	return r.path
 }
 
 // NewStaticConfigReloader constructs a ConfigReloader backed by an in-memory ShimConfig (for tests).
@@ -107,37 +124,39 @@ func (r *ConfigReloader) Reload() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	f, err := os.Open(r.path)
+	srcPath := r.activePath()
+	f, err := os.Open(srcPath)
 	if err != nil {
-		return fmt.Errorf("open shim config %s: %w", r.path, err)
+		return fmt.Errorf("open shim config %s: %w", srcPath, err)
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("stat shim config %s: %w", r.path, err)
+		return fmt.Errorf("stat shim config %s: %w", srcPath, err)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
 	if err != nil {
-		return fmt.Errorf("read shim config %s: %w", r.path, err)
+		return fmt.Errorf("read shim config %s: %w", srcPath, err)
 	}
 	sum := sha256.Sum256(raw)
 	var cfg agentspec.ShimConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return fmt.Errorf("parse shim config %s: %w", r.path, err)
+		return fmt.Errorf("parse shim config %s: %w", srcPath, err)
 	}
 	st, err := buildLoadedState(cfg)
 	if err != nil {
 		return err
 	}
 	r.state.Store(st)
+	r.lastPath = srcPath
 	r.lastMtime = info.ModTime()
 	r.lastSize = info.Size()
 	r.lastHash = sum
 	return nil
 }
 
-// StartWatching polls shim.json for changes (mtime, size, or content hash delta) and hot-reloads atomically.
+// StartWatching polls shim.json (and writable .shim-override.json) for changes and hot-reloads atomically.
 // Invalid/partial mid-write updates are logged and ignored so the previous valid config stays active.
 func (r *ConfigReloader) StartWatching(ctx context.Context, interval time.Duration) {
 	if r == nil || r.path == "" {
@@ -154,19 +173,20 @@ func (r *ConfigReloader) StartWatching(ctx context.Context, interval time.Durati
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				raw, err := os.ReadFile(r.path)
+				srcPath := r.activePath()
+				raw, err := os.ReadFile(srcPath)
 				if err != nil {
 					continue
 				}
 				sum := sha256.Sum256(raw)
 				r.mu.Lock()
-				changed := sum != r.lastHash
+				changed := srcPath != r.lastPath || sum != r.lastHash
 				r.mu.Unlock()
 				if !changed {
 					continue
 				}
 				if err := r.Reload(); err != nil {
-					r.logger.Warn("shim config hot-reload skipped (keeping previous config)", "path", r.path, "err", err)
+					r.logger.Warn("shim config hot-reload skipped (keeping previous config)", "path", srcPath, "err", err)
 					continue
 				}
 				st := r.State()

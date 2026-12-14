@@ -30,10 +30,11 @@ func main() {
 		}
 	}
 	modelSyncer := agentshim.NewModelSyncer(agentshim.ModelSyncOptions{
-		BaseConfigPath:    envOr("LEAFLOW_OPENCODE_BASE_CONFIG", agentshim.DefaultBaseOpenCodeConfigPath),
-		ManagedConfigPath: envOr("LEAFLOW_OPENCODE_MANAGED_CONFIG", agentshim.DefaultManagedOpenCodeConfigPath),
-		Interval:          modelSyncInterval,
-		Logger:            logger,
+		BaseConfigPath:     envOr("LEAFLOW_OPENCODE_BASE_CONFIG", agentshim.DefaultBaseOpenCodeConfigPath),
+		OverrideConfigPath: envOr("LEAFLOW_OPENCODE_OVERRIDE_CONFIG", ""),
+		ManagedConfigPath:  envOr("LEAFLOW_OPENCODE_MANAGED_CONFIG", agentshim.DefaultManagedOpenCodeConfigPath),
+		Interval:           modelSyncInterval,
+		Logger:             logger,
 	})
 	if *syncModelsOnce {
 		syncCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -91,6 +92,9 @@ func main() {
 					logger.Warn("sighup shim config reload failed", "err", rErr)
 				} else {
 					logger.Info("reloaded shim config via SIGHUP")
+				}
+				if _, mErr := modelSyncer.ApplyBaseConfigUpdate(ctx); mErr != nil {
+					logger.Warn("sighup opencode config sync failed", "err", mErr)
 				}
 			}
 		}

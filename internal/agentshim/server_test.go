@@ -163,6 +163,19 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 		})
 	})
 
+	mux.HandleFunc("POST /api/experimental/mcp/{server}/connect", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/experimental/mcp/{server}/disconnect", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("POST /api/session/{id}/interrupt", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -407,11 +420,15 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/fs/write", adminSessionToken, map[string]any{
 		"path": danglingLink,
 	}, nil).Code)
-	// Config, credential, MCP, and automation endpoints via harness proxy are forbidden!
+	// Config, credential, MCP add/remove, and automation endpoints via harness proxy are forbidden!
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPatch, "/harness/experimental/config", adminSessionToken, map[string]any{"shell": "/bin/sh"}, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/credential", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPut, "/harness/experimental/mcp/evil", adminSessionToken, map[string]any{"type": "local"}, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodDelete, "/harness/experimental/mcp/docs", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/automation", adminSessionToken, map[string]any{}, nil).Code)
+	// Safe MCP lifecycle connect/disconnect toggles on existing control-plane-managed servers ARE allowed!
+	require.Equal(t, http.StatusNoContent, doReq(http.MethodPost, "/harness/experimental/mcp/docs/connect", adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusNoContent, doReq(http.MethodPost, "/harness/experimental/mcp/docs/disconnect", adminSessionToken, nil, nil).Code)
 	// Percent-encoded valid workspace path (%2F) from official OpenCode v2 clients MUST succeed!
 	encodedWS := strings.ReplaceAll(filepath.Join(dataRoot, "workspace"), "/", "%2F")
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{

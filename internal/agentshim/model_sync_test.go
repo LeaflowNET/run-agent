@@ -194,3 +194,54 @@ func TestModelSyncerCustomPlainOpenAIGateway(t *testing.T) {
 	require.Equal(t, "my-org/coder-v2", m["modelID"])
 	require.Equal(t, true, m["capabilities"].(map[string]any)["tools"])
 }
+
+func TestModelSyncerHotOverrideAppliesMCPWithoutRefetchingModels(t *testing.T) {
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","created":1793013934,"output_modalities":["text"],"capabilities":{"function_calling":true}}]}`))
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	basePath := filepath.Join(tmpDir, "ro", "opencode.json")
+	overridePath := filepath.Join(tmpDir, "managed", ".base-override.json")
+	managedPath := filepath.Join(tmpDir, "managed", "opencode.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(basePath), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(managedPath), 0o755))
+
+	initialBase := `{"providers":{"canopy":{"name":"Leaflow Canopy","package":"@opencode/ai/providers/openai-compatible","env":["CANOPY_API_KEY"],"settings":{"baseURL":"` + srv.URL + `/v1"}}}}`
+	require.NoError(t, os.WriteFile(basePath, []byte(initialBase), 0o644))
+
+	syncer := NewModelSyncer(ModelSyncOptions{
+		BaseConfigPath:     basePath,
+		OverrideConfigPath: overridePath,
+		ManagedConfigPath:  managedPath,
+		HTTPClient:         srv.Client(),
+		EnvLookup:          func(string) string { return "sk-canopy" },
+	})
+
+	count, err := syncer.SyncOnce(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, int32(1), fetches.Load())
+
+	// Control plane hot-pushes a new persistent MCP server via .base-override.json.
+	hotOverride := `{"providers":{"canopy":{"name":"Leaflow Canopy","package":"@opencode/ai/providers/openai-compatible","env":["CANOPY_API_KEY"],"settings":{"baseURL":"` + srv.URL + `/v1"}}},"mcp":{"servers":{"docs":{"type":"remote","url":"https://mcp.context7.com/mcp"}}}}`
+	require.NoError(t, os.WriteFile(overridePath, []byte(hotOverride), 0o644))
+
+	count2, err := syncer.ApplyBaseConfigUpdate(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, count2)
+	require.Equal(t, int32(1), fetches.Load(), "hot MCP update should reuse cached discovered models")
+
+	outBytes, err := os.ReadFile(managedPath)
+	require.NoError(t, err)
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(outBytes, &out))
+	mcpServers := out["mcp"].(map[string]any)["servers"].(map[string]any)
+	require.Contains(t, mcpServers, "docs")
+	canopyModels := out["providers"].(map[string]any)["canopy"].(map[string]any)["models"].(map[string]any)
+	require.Contains(t, canopyModels, "claude-opus-5-5")
+}

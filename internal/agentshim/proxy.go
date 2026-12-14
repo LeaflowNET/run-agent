@@ -183,6 +183,25 @@ func isMutationMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
+// isAllowedMCPLifecycleAction permits safe POST reconnect/disconnect toggles on existing
+// control-plane-managed MCP servers while keeping add/edit/delete mutations strictly blocked.
+func isAllowedMCPLifecycleAction(method, lowCleanSubpath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	for _, prefix := range []string{"/experimental/mcp/", "/mcp/"} {
+		if !strings.HasPrefix(lowCleanSubpath, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(lowCleanSubpath, prefix)
+		parts := strings.Split(rest, "/")
+		if len(parts) == 2 && parts[0] != "" && (parts[1] == "connect" || parts[1] == "disconnect") {
+			return true
+		}
+	}
+	return false
+}
+
 func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) error {
 	low := strings.ToLower(cleanSubpath)
 	mutating := isMutationMethod(method)
@@ -193,9 +212,13 @@ func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 		return fmt.Errorf("harness credential endpoints are managed through the control plane API")
 	}
 
-	// Never allow harness proxy callers to mutate platform-managed config, MCP servers,
+	// Never allow harness proxy callers to mutate platform-managed config, MCP server definitions,
 	// automations, saved permissions, or session shell environments.
+	// Safe lifecycle reconnect/disconnect actions on already-configured MCP servers ARE allowed.
 	if mutating {
+		if isAllowedMCPLifecycleAction(method, low) {
+			return nil
+		}
 		if low == "/config" || strings.HasPrefix(low, "/config/") ||
 			low == "/experimental/config" || strings.HasPrefix(low, "/experimental/config/") ||
 			low == "/mcp" || strings.HasPrefix(low, "/mcp/") ||
