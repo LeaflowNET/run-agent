@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/LeaflowNET/run-agent/internal/auth"
 	"github.com/LeaflowNET/run-agent/internal/config"
 	"github.com/LeaflowNET/run-agent/internal/opencode"
 )
@@ -28,12 +27,11 @@ const (
 )
 
 var (
-	errTaskNotResumable      = errors.New("task is not waiting for input and cannot be resumed")
-	errTaskAlreadyRunning    = errors.New("task is already running")
-	errTaskContextMismatch   = errors.New("message contextId does not match existing task contextId")
-	errInvalidApprovalReply  = errors.New("unrecognized approval reply")
-	errInvalidFormReply      = errors.New("invalid form reply")
-	errApprovalRequiresAdmin = errors.New("approving escalated permissions requires agent:admin scope (reply \"reject\" to decline or approve from the Console)")
+	errTaskNotResumable     = errors.New("task is not waiting for input and cannot be resumed")
+	errTaskAlreadyRunning   = errors.New("task is already running")
+	errTaskContextMismatch  = errors.New("message contextId does not match existing task contextId")
+	errInvalidApprovalReply = errors.New("unrecognized approval reply")
+	errInvalidFormReply     = errors.New("invalid form reply")
 )
 
 type ctxLockEntry struct {
@@ -200,14 +198,13 @@ func (rt *Runtime) ensureContextSession(ctx context.Context, cfg config.ShimConf
 	return &binding, nil
 }
 
-func (rt *Runtime) createRunner(cfg config.ShimConfig, task *Task, initialMsg Message, ownerID string, detached bool) *taskRunner {
+func (rt *Runtime) createRunner(cfg config.ShimConfig, task *Task, initialMsg Message, detached bool) *taskRunner {
 	runCtx, runCancel := context.WithTimeout(rt.baseCtx, rt.execTimeout)
 	r := &taskRunner{
 		runtime:          rt,
 		cfg:              cfg,
 		taskID:           task.ID,
 		contextID:        task.ContextID,
-		ownerID:          ownerID,
 		initialMsg:       initialMsg,
 		detached:         detached,
 		runCtx:           runCtx,
@@ -464,7 +461,6 @@ type taskRunner struct {
 	cfg        config.ShimConfig
 	taskID     string
 	contextID  string
-	ownerID    string
 	initialMsg Message
 	detached   bool
 
@@ -877,7 +873,7 @@ func (r *taskRunner) handleExternalInputResolved(requestID string) {
 	r.persistAndPush(snap)
 }
 
-func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Message, wantStream bool, inlinePush *TaskPushNotificationConfig) (*taskSubscription, error) {
+func (r *taskRunner) Resume(ctx context.Context, msg Message, wantStream bool, inlinePush *TaskPushNotificationConfig) (*taskSubscription, error) {
 	r.mu.Lock()
 	if r.finished || !r.paused || len(r.pendingOrder) == 0 {
 		r.mu.Unlock()
@@ -940,9 +936,6 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 		}
 		if parsedPerm.RequestID != "" {
 			targetID = parsedPerm.RequestID
-		}
-		if parsedPerm.Decision != "reject" && !ident.IsAdmin() {
-			return nil, errApprovalRequiresAdmin
 		}
 	}
 

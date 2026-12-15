@@ -114,10 +114,10 @@ func (s *Server) Routes() http.Handler {
 	// A2A v1.0 (+ v0.3 legacy) Discovery, JSON-RPC 2.0, and HTTP+JSON REST bindings.
 	s.a2a.RegisterRoutes(mux)
 
-	// Supervised Auto-Review audit endpoint (agent:admin scope).
+	// Supervised Auto-Review audit endpoint.
 	mux.HandleFunc("GET /harness-guard/reviews", s.handleHarnessGuardReviews)
 
-	// Authenticated OpenCode Harness HTTP + SSE passthrough (agent:admin scope).
+	// Authenticated OpenCode Harness HTTP + SSE passthrough.
 	mux.Handle("/harness/", s.harness)
 	mux.Handle("/harness", s.harness)
 	mux.Handle("/opencode/", s.harness)
@@ -160,7 +160,7 @@ func (s *Server) handleHarnessGuardReviews(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})
 		return
 	}
-	if _, status, msg := s.auth.Authenticate(r, auth.ScopeAgentAdmin); status != 0 {
+	if _, status, msg := s.auth.Authenticate(r); status != 0 {
 		s.auth.WriteError(w, r, status, msg)
 		return
 	}

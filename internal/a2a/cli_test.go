@@ -60,7 +60,6 @@ func TestA2ACLICompatibility(t *testing.T) {
 				Name:      "a2a-cli",
 				KeyPrefix: "lfag_live_a2ac",
 				SHA256Hex: sha256Hex(a2aKeyPlain),
-				Scopes:    []string{auth.ScopeA2AInvoke},
 			},
 		},
 		ConfigGeneration: 1,

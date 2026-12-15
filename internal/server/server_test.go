@@ -281,17 +281,15 @@ func TestServerAuthHotReloadA2AGuardAndDirectoryJail(t *testing.T) {
 		APIKeys: []config.ShimKeyEntry{
 			{
 				ID:        "key-1",
-				Name:      "a2a-client",
+				Name:      "client-1",
 				KeyPrefix: "lfag_live_secr",
 				SHA256Hex: sha256Hex(a2aKeyPlain),
-				Scopes:    []string{auth.ScopeA2AInvoke},
 			},
 			{
 				ID:        "key-2",
-				Name:      "admin-client",
+				Name:      "client-2",
 				KeyPrefix: "lfag_live_secr",
 				SHA256Hex: sha256Hex(adminKeyPlain),
-				Scopes:    []string{auth.ScopeAgentAdmin},
 			},
 		},
 		ConfigGeneration: 1,
@@ -357,12 +355,11 @@ func TestServerAuthHotReloadA2AGuardAndDirectoryJail(t *testing.T) {
 	require.Contains(t, cardAuth.Body.String(), `"httpAuthSecurityScheme"`)
 	require.Contains(t, cardAuth.Body.String(), `"code-audit"`)
 
-	// 3. Mint short-lived Ed25519 Session Token (agent:admin) and verify access & wrong-agent rejection.
+	// 3. Mint short-lived Ed25519 Session Token and verify access & wrong-agent rejection.
 	adminSessionToken, _, err := signer.Mint(auth.MintInput{
 		UserID:    "user-1",
 		ProjectID: projectID,
 		AgentID:   agentID,
-		Scopes:    []string{auth.ScopeAgentAdmin},
 		TTL:       5 * time.Minute,
 	})
 	require.NoError(t, err)
@@ -370,16 +367,15 @@ func TestServerAuthHotReloadA2AGuardAndDirectoryJail(t *testing.T) {
 		UserID:    "user-1",
 		ProjectID: projectID,
 		AgentID:   "agt_different",
-		Scopes:    []string{auth.ScopeAgentAdmin},
 		TTL:       5 * time.Minute,
 	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/a2a/extended-card", otherAgentToken, nil, nil).Code)
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/a2a/extended-card", adminSessionToken, nil, nil).Code)
 
-	// 3b. /harness-guard/reviews requires agent:admin.
+	// 3b. /harness-guard/reviews requires authentication (any valid agent credential works).
 	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/harness-guard/reviews", "", nil, nil).Code)
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness-guard/reviews", a2aKeyPlain, nil, nil).Code)
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/harness-guard/reviews", a2aKeyPlain, nil, nil).Code)
 	revResp := doReq(http.MethodGet, "/harness-guard/reviews", adminKeyPlain, nil, nil)
 	require.Equal(t, http.StatusOK, revResp.Code, revResp.Body.String())
 	var auditResp struct {
@@ -391,8 +387,9 @@ func TestServerAuthHotReloadA2AGuardAndDirectoryJail(t *testing.T) {
 	require.Equal(t, "supervised", auditResp.PermissionsMode)
 	require.True(t, auditResp.Enabled)
 
-	// 4. Scope enforcement & browser CSRF header stripping on /harness/*.
-	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", a2aKeyPlain, nil, nil).Code)
+	// 4. Unified auth & browser CSRF header stripping on /harness/*.
+	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/harness/session", "", nil, nil).Code)
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/harness/session", a2aKeyPlain, nil, nil).Code)
 	ocOK := doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": filepath.Join(dataRoot, "workspace"),
 		"Origin":            "https://console.leaflow.net",

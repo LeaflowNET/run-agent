@@ -36,19 +36,17 @@ type ContextBinding struct {
 type persistedState struct {
 	Contexts    map[string]*ContextBinding                       `json:"contexts"`
 	Tasks       map[string]*Task                                 `json:"tasks"`
-	TaskOwners  map[string]string                                `json:"task_owners,omitempty"`
 	PushConfigs map[string]map[string]*TaskPushNotificationConfig `json:"push_configs,omitempty"`
 }
 
 // StateStore durably persists A2A contextId -> sessionID mappings, recent A2A tasks,
-// task ownership, and redacted push notification metadata under /data/.leaflow/a2a_state.json.
+// and redacted push notification metadata under /data/.leaflow/a2a_state.json.
 // Webhook secrets (Token / Authentication.Credentials) are held strictly in memory and never written to disk.
 type StateStore struct {
 	path        string
 	mu          sync.RWMutex
 	contexts    map[string]*ContextBinding
 	tasks       map[string]*Task
-	taskOwners  map[string]string
 	pushConfigs map[string]map[string]*TaskPushNotificationConfig
 }
 
@@ -57,7 +55,6 @@ func NewStateStore(statePath string) *StateStore {
 		path:        statePath,
 		contexts:    make(map[string]*ContextBinding),
 		tasks:       make(map[string]*Task),
-		taskOwners:  make(map[string]string),
 		pushConfigs: make(map[string]map[string]*TaskPushNotificationConfig),
 	}
 	s.load()
@@ -79,9 +76,6 @@ func (s *StateStore) load() {
 	}
 	if st.Contexts != nil {
 		s.contexts = st.Contexts
-	}
-	if st.TaskOwners != nil {
-		s.taskOwners = st.TaskOwners
 	}
 	if st.PushConfigs != nil {
 		s.pushConfigs = st.PushConfigs
@@ -159,7 +153,6 @@ func (s *StateStore) persistLocked() {
 		})
 		for i := 0; i < len(list)-maxPersistedTasks; i++ {
 			delete(s.tasks, list[i].id)
-			delete(s.taskOwners, list[i].id)
 			delete(s.pushConfigs, list[i].id)
 		}
 	}
@@ -181,7 +174,6 @@ func (s *StateStore) persistLocked() {
 	raw, err := json.Marshal(persistedState{
 		Contexts:    s.contexts,
 		Tasks:       s.tasks,
-		TaskOwners:  s.taskOwners,
 		PushConfigs: redactedPush,
 	})
 	if err != nil {
@@ -238,14 +230,8 @@ func (s *StateStore) PutTask(t *Task) {
 	s.persistLocked()
 }
 
-func (s *StateStore) GetTaskOwner(taskID string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.taskOwners[taskID]
-}
-
-// CreateTaskIfAbsent atomically registers a new task and its owner if its ID does not already exist.
-func (s *StateStore) CreateTaskIfAbsent(t *Task, ownerID string) (*Task, bool) {
+// CreateTaskIfAbsent atomically registers a new task if its ID does not already exist.
+func (s *StateStore) CreateTaskIfAbsent(t *Task) (*Task, bool) {
 	if t == nil || t.ID == "" {
 		return nil, false
 	}
@@ -255,9 +241,6 @@ func (s *StateStore) CreateTaskIfAbsent(t *Task, ownerID string) (*Task, bool) {
 		return cloneTask(existing), false
 	}
 	s.tasks[t.ID] = cloneTask(t)
-	if ownerID != "" {
-		s.taskOwners[t.ID] = ownerID
-	}
 	s.persistLocked()
 	return nil, true
 }
@@ -283,7 +266,6 @@ func (s *StateStore) CancelTask(taskID, nowTS string) (*Task, bool, bool) {
 
 // ListTasksFilter specifies optional filters and pagination for ListTasks.
 type ListTasksFilter struct {
-	OwnerID              string
 	ContextID            string
 	Status               string
 	PageSize             int
@@ -305,11 +287,6 @@ func (s *StateStore) ListTasks(filter ListTasksFilter) ([]*Task, int) {
 
 	matched := make([]*Task, 0, len(s.tasks))
 	for _, t := range s.tasks {
-		if filter.OwnerID != "" {
-			if owner := s.taskOwners[t.ID]; owner != "" && owner != filter.OwnerID {
-				continue
-			}
-		}
 		if filter.ContextID != "" && t.ContextID != filter.ContextID {
 			continue
 		}

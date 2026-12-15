@@ -128,13 +128,6 @@ func (h *Handler) now() time.Time {
 	return time.Now()
 }
 
-func (h *Handler) canAccessTask(ident *auth.Identity, taskID string) bool {
-	if ident == nil {
-		return false
-	}
-	return ident.CanAccessOwner(h.state.GetTaskOwner(taskID))
-}
-
 // ---------------------------------------------------------------------------
 // Wire Request/Response Structs & Error Helpers
 // ---------------------------------------------------------------------------
@@ -331,8 +324,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "A2A protocol is disabled for this agent"})
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -367,7 +359,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, req.ID, -32602, "Invalid params: "+err.Error())
 			return
 		}
-		task, err := h.dispatchSend(r.Context(), ident, cfg, params)
+		task, err := h.dispatchSend(r.Context(), cfg, params)
 		if err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
@@ -380,7 +372,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, req.ID, -32602, "Invalid params: "+err.Error())
 			return
 		}
-		task, err := h.dispatchSend(r.Context(), ident, cfg, params)
+		task, err := h.dispatchSend(r.Context(), cfg, params)
 		if err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
@@ -393,7 +385,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, req.ID, -32602, "Invalid params: "+err.Error())
 			return
 		}
-		h.executeStream(w, r, ident, cfg, params, true, false, req.ID)
+		h.executeStream(w, r, cfg, params, true, false, req.ID)
 
 	case "message/stream":
 		var params sendParams
@@ -401,7 +393,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, req.ID, -32602, "Invalid params: "+err.Error())
 			return
 		}
-		h.executeStream(w, r, ident, cfg, params, true, true, req.ID)
+		h.executeStream(w, r, cfg, params, true, true, req.ID)
 
 	case "GetTask":
 		var params taskIDParams
@@ -410,10 +402,6 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taskID := strings.TrimSpace(params.ID)
-		if !h.canAccessTask(ident, taskID) {
-			writeRPCErrorWithReason(w, req.ID, -32001, "TASK_NOT_FOUND", "Task not found")
-			return
-		}
 		task, ok := h.state.GetTask(taskID)
 		if !ok {
 			writeRPCErrorWithReason(w, req.ID, -32001, "TASK_NOT_FOUND", "Task not found")
@@ -430,10 +418,6 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taskID := strings.TrimSpace(params.ID)
-		if !h.canAccessTask(ident, taskID) {
-			writeRPCErrorWithReason(w, req.ID, -32001, "TASK_NOT_FOUND", "Task not found")
-			return
-		}
 		task, ok := h.state.GetTask(taskID)
 		if !ok {
 			writeRPCErrorWithReason(w, req.ID, -32001, "TASK_NOT_FOUND", "Task not found")
@@ -450,7 +434,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		resp, err := h.listTasks(ident, params)
+		resp, err := h.listTasks(params)
 		if err != nil {
 			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", err.Error())
 			return
@@ -463,7 +447,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: task id is required")
 			return
 		}
-		task, err := h.cancelTask(r.Context(), ident, strings.TrimSpace(params.ID))
+		task, err := h.cancelTask(r.Context(), strings.TrimSpace(params.ID))
 		if err != nil {
 			if errors.Is(err, errTaskNotCancelable) {
 				writeRPCErrorWithReason(w, req.ID, -32002, "TASK_NOT_CANCELABLE", err.Error())
@@ -481,7 +465,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: task id is required")
 			return
 		}
-		task, err := h.cancelTask(r.Context(), ident, strings.TrimSpace(params.ID))
+		task, err := h.cancelTask(r.Context(), strings.TrimSpace(params.ID))
 		if err != nil {
 			if errors.Is(err, errTaskNotCancelable) {
 				writeRPCErrorWithReason(w, req.ID, -32002, "TASK_NOT_CANCELABLE", err.Error())
@@ -498,7 +482,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: task id is required")
 			return
 		}
-		h.executeSubscribeTask(w, r, ident, strings.TrimSpace(params.ID), true, req.ID)
+		h.executeSubscribeTask(w, r, strings.TrimSpace(params.ID), true, req.ID)
 
 	case "CreateTaskPushNotificationConfig", "tasks/pushNotificationConfig/set":
 		var params pushConfigParams
@@ -506,7 +490,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: "+err.Error())
 			return
 		}
-		saved, err := h.createPushConfig(ident, params.TaskID, params)
+		saved, err := h.createPushConfig(params.TaskID, params)
 		if err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
@@ -524,7 +508,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taskID, configID := resolvePushConfigLookup(params)
-		pushCfg, err := h.getPushConfig(ident, taskID, configID, req.Method == "tasks/pushNotificationConfig/get")
+		pushCfg, err := h.getPushConfig(taskID, configID, req.Method == "tasks/pushNotificationConfig/get")
 		if err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
@@ -545,7 +529,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 		if taskID == "" {
 			taskID = strings.TrimSpace(params.ID)
 		}
-		resp, err := h.listPushConfigs(ident, taskID, params.PageSize, params.PageToken)
+		resp, err := h.listPushConfigs(taskID, params.PageSize, params.PageToken)
 		if err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
@@ -567,7 +551,7 @@ func (h *Handler) handleRPC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taskID, configID := resolvePushConfigLookup(params)
-		if err := h.deletePushConfig(ident, taskID, configID); err != nil {
+		if err := h.deletePushConfig(taskID, configID); err != nil {
 			writeErrorRPC(w, req.ID, err)
 			return
 		}
@@ -591,8 +575,7 @@ func (h *Handler) handleRESTSend(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -604,7 +587,7 @@ func (h *Handler) handleRESTSend(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid request body: "+err.Error())
 		return
 	}
-	task, err := h.dispatchSend(r.Context(), ident, snap.Config, params)
+	task, err := h.dispatchSend(r.Context(), snap.Config, params)
 	if err != nil {
 		writeErrorREST(w, err)
 		return
@@ -618,8 +601,7 @@ func (h *Handler) handleRESTStream(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -631,7 +613,7 @@ func (h *Handler) handleRESTStream(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid request body: "+err.Error())
 		return
 	}
-	h.executeStream(w, r, ident, snap.Config, params, false, false, nil)
+	h.executeStream(w, r, snap.Config, params, false, false, nil)
 }
 
 func (h *Handler) handleRESTListTasks(w http.ResponseWriter, r *http.Request) {
@@ -640,8 +622,7 @@ func (h *Handler) handleRESTListTasks(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -672,7 +653,7 @@ func (h *Handler) handleRESTListTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		params.HistoryLength = &n
 	}
-	resp, err := h.listTasks(ident, params)
+	resp, err := h.listTasks(params)
 	if err != nil {
 		writeRESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
@@ -686,8 +667,7 @@ func (h *Handler) handleRESTGetTask(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -695,10 +675,6 @@ func (h *Handler) handleRESTGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := strings.TrimSpace(r.PathValue("task_id"))
-	if !h.canAccessTask(ident, taskID) {
-		writeRESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "TASK_NOT_FOUND", "task not found")
-		return
-	}
 	task, ok := h.state.GetTask(taskID)
 	if !ok {
 		writeRESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "TASK_NOT_FOUND", "task not found")
@@ -719,8 +695,7 @@ func (h *Handler) handleRESTTaskAction(w http.ResponseWriter, r *http.Request) {
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -741,7 +716,7 @@ func (h *Handler) handleRESTTaskAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "cancel":
-		task, err := h.cancelTask(r.Context(), ident, taskID)
+		task, err := h.cancelTask(r.Context(), taskID)
 		if err != nil {
 			if errors.Is(err, errTaskNotCancelable) {
 				writeRESTErrorWithReason(w, http.StatusBadRequest, "FAILED_PRECONDITION", "TASK_NOT_CANCELABLE", err.Error())
@@ -753,7 +728,7 @@ func (h *Handler) handleRESTTaskAction(w http.ResponseWriter, r *http.Request) {
 		normalizeTaskV1InPlace(task)
 		writeJSON(w, http.StatusOK, task)
 	case "subscribe":
-		h.executeSubscribeTask(w, r, ident, taskID, false, nil)
+		h.executeSubscribeTask(w, r, taskID, false, nil)
 	default:
 		writeRESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "METHOD_NOT_FOUND", "unsupported task action")
 	}
@@ -765,8 +740,7 @@ func (h *Handler) handleRESTCreatePushConfig(w http.ResponseWriter, r *http.Requ
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -778,7 +752,7 @@ func (h *Handler) handleRESTCreatePushConfig(w http.ResponseWriter, r *http.Requ
 		writeRESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid request body: "+err.Error())
 		return
 	}
-	saved, err := h.createPushConfig(ident, r.PathValue("task_id"), params)
+	saved, err := h.createPushConfig(r.PathValue("task_id"), params)
 	if err != nil {
 		writeErrorREST(w, err)
 		return
@@ -792,15 +766,14 @@ func (h *Handler) handleRESTGetPushConfig(w http.ResponseWriter, r *http.Request
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
 	if !checkRESTVersion(w, r) {
 		return
 	}
-	cfg, err := h.getPushConfig(ident, r.PathValue("task_id"), r.PathValue("config_id"), false)
+	cfg, err := h.getPushConfig(r.PathValue("task_id"), r.PathValue("config_id"), false)
 	if err != nil {
 		writeErrorREST(w, err)
 		return
@@ -814,8 +787,7 @@ func (h *Handler) handleRESTListPushConfigs(w http.ResponseWriter, r *http.Reque
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -832,7 +804,7 @@ func (h *Handler) handleRESTListPushConfigs(w http.ResponseWriter, r *http.Reque
 		}
 		pageSize = n
 	}
-	resp, err := h.listPushConfigs(ident, r.PathValue("task_id"), pageSize, q.Get("pageToken"))
+	resp, err := h.listPushConfigs(r.PathValue("task_id"), pageSize, q.Get("pageToken"))
 	if err != nil {
 		writeErrorREST(w, err)
 		return
@@ -846,15 +818,14 @@ func (h *Handler) handleRESTDeletePushConfig(w http.ResponseWriter, r *http.Requ
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	ident, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke)
-	if status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
 	if !checkRESTVersion(w, r) {
 		return
 	}
-	if err := h.deletePushConfig(ident, r.PathValue("task_id"), r.PathValue("config_id")); err != nil {
+	if err := h.deletePushConfig(r.PathValue("task_id"), r.PathValue("config_id")); err != nil {
 		writeErrorREST(w, err)
 		return
 	}
@@ -877,16 +848,13 @@ func resolvePushConfigLookup(params pushConfigParams) (taskID, configID string) 
 	return taskID, configID
 }
 
-func (h *Handler) createPushConfig(ident *auth.Identity, taskID string, params pushConfigParams) (*TaskPushNotificationConfig, error) {
+func (h *Handler) createPushConfig(taskID string, params pushConfigParams) (*TaskPushNotificationConfig, error) {
 	resolvedTaskID := strings.TrimSpace(taskID)
 	if resolvedTaskID == "" {
 		resolvedTaskID = strings.TrimSpace(params.TaskID)
 	}
 	if resolvedTaskID == "" {
 		return nil, &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: "taskId is required"}
-	}
-	if !h.canAccessTask(ident, resolvedTaskID) {
-		return nil, &requestError{httpStatus: http.StatusNotFound, rpcCode: -32001, grpcStatus: "NOT_FOUND", reason: "TASK_NOT_FOUND", message: "Task not found"}
 	}
 	cfg := &TaskPushNotificationConfig{
 		ID:             strings.TrimSpace(params.ID),
@@ -922,14 +890,11 @@ func (h *Handler) createPushConfig(ident *auth.Identity, taskID string, params p
 	return saved, nil
 }
 
-func (h *Handler) getPushConfig(ident *auth.Identity, taskID, configID string, allowFirstLegacy bool) (*TaskPushNotificationConfig, error) {
+func (h *Handler) getPushConfig(taskID, configID string, allowFirstLegacy bool) (*TaskPushNotificationConfig, error) {
 	taskID = strings.TrimSpace(taskID)
 	configID = strings.TrimSpace(configID)
 	if taskID == "" {
 		return nil, &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: "taskId is required"}
-	}
-	if !h.canAccessTask(ident, taskID) {
-		return nil, &requestError{httpStatus: http.StatusNotFound, rpcCode: -32001, grpcStatus: "NOT_FOUND", reason: "TASK_NOT_FOUND", message: "Task not found"}
 	}
 	if configID == "" && allowFirstLegacy {
 		list, _, taskExists := h.state.ListPushConfigs(taskID, 1, 0)
@@ -954,13 +919,10 @@ func (h *Handler) getPushConfig(ident *auth.Identity, taskID, configID string, a
 	return cfg, nil
 }
 
-func (h *Handler) listPushConfigs(ident *auth.Identity, taskID string, pageSize int, pageToken string) (*listPushConfigsResponse, error) {
+func (h *Handler) listPushConfigs(taskID string, pageSize int, pageToken string) (*listPushConfigsResponse, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return nil, &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: "taskId is required"}
-	}
-	if !h.canAccessTask(ident, taskID) {
-		return nil, &requestError{httpStatus: http.StatusNotFound, rpcCode: -32001, grpcStatus: "NOT_FOUND", reason: "TASK_NOT_FOUND", message: "Task not found"}
 	}
 	offset := 0
 	if strings.TrimSpace(pageToken) != "" {
@@ -981,14 +943,11 @@ func (h *Handler) listPushConfigs(ident *auth.Identity, taskID string, pageSize 
 	return &listPushConfigsResponse{Configs: configs, NextPageToken: nextToken}, nil
 }
 
-func (h *Handler) deletePushConfig(ident *auth.Identity, taskID, configID string) error {
+func (h *Handler) deletePushConfig(taskID, configID string) error {
 	taskID = strings.TrimSpace(taskID)
 	configID = strings.TrimSpace(configID)
 	if taskID == "" || configID == "" {
 		return &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: "taskId and config id are required"}
-	}
-	if !h.canAccessTask(ident, taskID) {
-		return &requestError{httpStatus: http.StatusNotFound, rpcCode: -32001, grpcStatus: "NOT_FOUND", reason: "TASK_NOT_FOUND", message: "Task not found"}
 	}
 	taskExists, deleted := h.state.DeletePushConfig(taskID, configID)
 	if !taskExists {
@@ -1004,7 +963,7 @@ func (h *Handler) deletePushConfig(ident *auth.Identity, taskID, configID string
 // Task Dispatch, Streaming, Subscription & Cancellation
 // ---------------------------------------------------------------------------
 
-func (h *Handler) listTasks(ident *auth.Identity, params listTasksParams) (*listTasksResponse, error) {
+func (h *Handler) listTasks(params listTasksParams) (*listTasksResponse, error) {
 	pageSize := params.PageSize
 	if pageSize <= 0 {
 		pageSize = 50
@@ -1028,13 +987,8 @@ func (h *Handler) listTasks(ident *auth.Identity, params listTasksParams) (*list
 		}
 		after = &ts
 	}
-	ownerFilter := ""
-	if ident != nil && !ident.IsAdmin() {
-		ownerFilter = ident.OwnerID()
-	}
 
 	tasks, total := h.state.ListTasks(ListTasksFilter{
-		OwnerID:              ownerFilter,
 		ContextID:            params.ContextID,
 		Status:               params.Status,
 		PageSize:             pageSize,
@@ -1072,8 +1026,6 @@ func mapResumeError(err error) error {
 		return reqErr
 	}
 	switch {
-	case errors.Is(err, errApprovalRequiresAdmin):
-		return &requestError{httpStatus: http.StatusForbidden, rpcCode: -32004, grpcStatus: "PERMISSION_DENIED", reason: "PERMISSION_DENIED", message: err.Error()}
 	case errors.Is(err, errInvalidApprovalReply), errors.Is(err, errInvalidFormReply), errors.Is(err, errTaskContextMismatch):
 		return &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: err.Error()}
 	case errors.Is(err, errTaskAlreadyRunning):
@@ -1085,7 +1037,7 @@ func mapResumeError(err error) error {
 	}
 }
 
-func (h *Handler) checkContextNotPaused(ident *auth.Identity, contextID string) error {
+func (h *Handler) checkContextNotPaused(contextID string) error {
 	ctxID := strings.TrimSpace(contextID)
 	if ctxID == "" {
 		return nil
@@ -1094,14 +1046,11 @@ func (h *Handler) checkContextNotPaused(ident *auth.Identity, contextID string) 
 	if !paused {
 		return nil
 	}
-	msg := fmt.Sprintf("context %q currently has a task waiting for input; resume or cancel it before starting a new task", ctxID)
-	if h.canAccessTask(ident, pausedTaskID) {
-		msg = fmt.Sprintf("context %q currently has task %q waiting for input (TASK_STATE_INPUT_REQUIRED); resume or cancel it first", ctxID, pausedTaskID)
-	}
+	msg := fmt.Sprintf("context %q currently has task %q waiting for input (TASK_STATE_INPUT_REQUIRED); resume or cancel it first", ctxID, pausedTaskID)
 	return &requestError{httpStatus: http.StatusConflict, rpcCode: -32602, grpcStatus: "FAILED_PRECONDITION", reason: "INVALID_PARAMS", message: msg}
 }
 
-func (h *Handler) initTask(ident *auth.Identity, cfg config.ShimConfig, params sendParams, initialState string) (*Task, Message, error) {
+func (h *Handler) initTask(cfg config.ShimConfig, params sendParams, initialState string) (*Task, Message, error) {
 	msg := params.Message
 	if strings.TrimSpace(msg.MessageID) == "" {
 		msg.MessageID = "msg_" + uuid.Must(uuid.NewV7()).String()
@@ -1136,9 +1085,9 @@ func (h *Handler) initTask(ident *auth.Identity, cfg config.ShimConfig, params s
 			"agent_id": cfg.AgentID,
 		},
 	}
-	if existing, inserted := h.state.CreateTaskIfAbsent(task, ident.OwnerID()); !inserted {
+	if existing, inserted := h.state.CreateTaskIfAbsent(task); !inserted {
 		conflictMsg := fmt.Sprintf("task id %q already exists", taskID)
-		if h.canAccessTask(ident, taskID) && existing != nil {
+		if existing != nil {
 			conflictMsg = fmt.Sprintf("task id %q already exists (context=%s)", taskID, existing.ContextID)
 		}
 		return nil, Message{}, &requestError{httpStatus: http.StatusConflict, rpcCode: -32602, grpcStatus: "ALREADY_EXISTS", reason: "INVALID_PARAMS", message: conflictMsg}
@@ -1146,13 +1095,10 @@ func (h *Handler) initTask(ident *auth.Identity, cfg config.ShimConfig, params s
 	return task, msg, nil
 }
 
-func (h *Handler) lookupResumableRunner(ident *auth.Identity, taskID string) (*taskRunner, bool, error) {
+func (h *Handler) lookupResumableRunner(taskID string) (*taskRunner, bool, error) {
 	existing, exists := h.state.GetTask(taskID)
 	if !exists {
 		return nil, false, nil
-	}
-	if !h.canAccessTask(ident, taskID) {
-		return nil, true, &requestError{httpStatus: http.StatusNotFound, rpcCode: -32001, grpcStatus: "NOT_FOUND", reason: "TASK_NOT_FOUND", message: "Task not found"}
 	}
 	state := normalizeV1TaskState(existing.Status.State)
 	if state != StateInputRequired {
@@ -1168,19 +1114,19 @@ func (h *Handler) lookupResumableRunner(ident *auth.Identity, taskID string) (*t
 	return runner, true, nil
 }
 
-func (h *Handler) dispatchSend(ctx context.Context, ident *auth.Identity, cfg config.ShimConfig, params sendParams) (*Task, error) {
+func (h *Handler) dispatchSend(ctx context.Context, cfg config.ShimConfig, params sendParams) (*Task, error) {
 	inlinePush, err := h.validateInlinePushConfig(params.Configuration)
 	if err != nil {
 		return nil, err
 	}
 
 	if reqTaskID := strings.TrimSpace(params.Message.TaskID); reqTaskID != "" {
-		runner, exists, lookupErr := h.lookupResumableRunner(ident, reqTaskID)
+		runner, exists, lookupErr := h.lookupResumableRunner(reqTaskID)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
 		if exists {
-			if _, err := runner.Resume(ctx, ident, params.Message, false, inlinePush); err != nil {
+			if _, err := runner.Resume(ctx, params.Message, false, inlinePush); err != nil {
 				return nil, mapResumeError(err)
 			}
 			if params.Configuration != nil && params.Configuration.ReturnImmediately {
@@ -1206,7 +1152,7 @@ func (h *Handler) dispatchSend(ctx context.Context, ident *auth.Identity, cfg co
 		}
 	}
 
-	if err := h.checkContextNotPaused(ident, params.Message.ContextID); err != nil {
+	if err := h.checkContextNotPaused(params.Message.ContextID); err != nil {
 		return nil, err
 	}
 	if !hasInboundPromptContent(params.Message) {
@@ -1214,7 +1160,7 @@ func (h *Handler) dispatchSend(ctx context.Context, ident *auth.Identity, cfg co
 	}
 
 	returnImmediately := params.Configuration != nil && params.Configuration.ReturnImmediately
-	task, msg, err := h.initTask(ident, cfg, params, StateSubmitted)
+	task, msg, err := h.initTask(cfg, params, StateSubmitted)
 	if err != nil {
 		return nil, err
 	}
@@ -1222,7 +1168,7 @@ func (h *Handler) dispatchSend(ctx context.Context, ident *auth.Identity, cfg co
 		return nil, err
 	}
 
-	runner := h.runtime.createRunner(cfg, task, msg, ident.OwnerID(), returnImmediately)
+	runner := h.runtime.createRunner(cfg, task, msg, returnImmediately)
 	if returnImmediately {
 		snapshot := cloneTask(task)
 		normalizeTaskV1InPlace(snapshot)
@@ -1275,7 +1221,6 @@ func (h *Handler) writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev 
 func (h *Handler) executeStream(
 	w http.ResponseWriter,
 	r *http.Request,
-	ident *auth.Identity,
 	cfg config.ShimConfig,
 	params sendParams,
 	wrapJSONRPC bool,
@@ -1307,13 +1252,13 @@ func (h *Handler) executeStream(
 	resumed := false
 
 	if reqTaskID := strings.TrimSpace(params.Message.TaskID); reqTaskID != "" {
-		existingRunner, exists, lookupErr := h.lookupResumableRunner(ident, reqTaskID)
+		existingRunner, exists, lookupErr := h.lookupResumableRunner(reqTaskID)
 		if lookupErr != nil {
 			writePreStreamErr(lookupErr)
 			return
 		}
 		if exists {
-			sub, err = existingRunner.Resume(r.Context(), ident, params.Message, true, inlinePush)
+			sub, err = existingRunner.Resume(r.Context(), params.Message, true, inlinePush)
 			if err != nil {
 				writePreStreamErr(mapResumeError(err))
 				return
@@ -1324,7 +1269,7 @@ func (h *Handler) executeStream(
 	}
 
 	if !resumed {
-		if err := h.checkContextNotPaused(ident, params.Message.ContextID); err != nil {
+		if err := h.checkContextNotPaused(params.Message.ContextID); err != nil {
 			writePreStreamErr(err)
 			return
 		}
@@ -1332,7 +1277,7 @@ func (h *Handler) executeStream(
 			writePreStreamErr(&requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: "message contains no text, data, or file parts"})
 			return
 		}
-		task, msg, initErr := h.initTask(ident, cfg, params, StateSubmitted)
+		task, msg, initErr := h.initTask(cfg, params, StateSubmitted)
 		if initErr != nil {
 			writePreStreamErr(initErr)
 			return
@@ -1341,7 +1286,7 @@ func (h *Handler) executeStream(
 			writePreStreamErr(err)
 			return
 		}
-		runner = h.runtime.createRunner(cfg, task, msg, ident.OwnerID(), false)
+		runner = h.runtime.createRunner(cfg, task, msg, false)
 		sub = runner.Subscribe(true)
 		runner.Start()
 	}
@@ -1388,7 +1333,6 @@ func (h *Handler) executeStream(
 func (h *Handler) executeSubscribeTask(
 	w http.ResponseWriter,
 	r *http.Request,
-	ident *auth.Identity,
 	taskID string,
 	wrapJSONRPC bool,
 	rpcID any,
@@ -1396,15 +1340,6 @@ func (h *Handler) executeSubscribeTask(
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeRESTError(w, http.StatusInternalServerError, "INTERNAL", "streaming unsupported")
-		return
-	}
-
-	if !h.canAccessTask(ident, taskID) {
-		if wrapJSONRPC {
-			writeRPCErrorWithReason(w, rpcID, -32001, "TASK_NOT_FOUND", "Task not found")
-		} else {
-			writeRESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "TASK_NOT_FOUND", "task not found")
-		}
 		return
 	}
 
@@ -1470,10 +1405,7 @@ func (h *Handler) executeSubscribeTask(
 	}
 }
 
-func (h *Handler) cancelTask(ctx context.Context, ident *auth.Identity, taskID string) (*Task, error) {
-	if !h.canAccessTask(ident, taskID) {
-		return nil, errTaskNotFound
-	}
+func (h *Handler) cancelTask(ctx context.Context, taskID string) (*Task, error) {
 	if runner := h.runtime.getRunner(taskID); runner != nil {
 		snap, transitioned := runner.Cancel(ctx, "Task canceled by caller")
 		if !transitioned {

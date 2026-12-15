@@ -270,13 +270,13 @@ func TestStateStoreRestartReconciliationAndSecretRedaction(t *testing.T) {
 		ID:        "task_done",
 		ContextID: "ctx_1",
 		Status:    TaskStatus{State: StateCompleted, Timestamp: formatTimestamp(time.Now())},
-	}, "key:k1")
+	})
 	store.CreateTaskIfAbsent(&Task{
 		ID:        "task_orphaned",
 		ContextID: "ctx_2",
 		Status:    TaskStatus{State: StateInputRequired, Timestamp: formatTimestamp(time.Now())},
 		Metadata:  map[string]any{"pending_permission_id": "perm_1"},
-	}, "key:k1")
+	})
 
 	saved, err := store.PutPushConfig(&TaskPushNotificationConfig{
 		ID:     "hook-1",
@@ -312,7 +312,6 @@ func TestStateStoreRestartReconciliationAndSecretRedaction(t *testing.T) {
 	doneTask, ok := reloaded.GetTask("task_done")
 	require.True(t, ok)
 	require.Equal(t, StateCompleted, doneTask.Status.State)
-	require.Equal(t, "key:k1", reloaded.GetTaskOwner("task_done"))
 
 	orphaned, ok := reloaded.GetTask("task_orphaned")
 	require.True(t, ok)
@@ -378,8 +377,8 @@ func TestPushNotificationsInlineDeliveryRetryRedactionAndIsolation(t *testing.T)
 		SessionsRootDir:     filepath.Join(dataRoot, "sessions"),
 		DataRootDir:         dataRoot,
 		APIKeys: []config.ShimKeyEntry{
-			{ID: "key-a", Name: "a", SHA256Hex: sha256Hex(keyA), Scopes: []string{auth.ScopeA2AInvoke}},
-			{ID: "key-b", Name: "b", SHA256Hex: sha256Hex(keyB), Scopes: []string{auth.ScopeA2AInvoke}},
+			{ID: "key-a", Name: "a", SHA256Hex: sha256Hex(keyA)},
+			{ID: "key-b", Name: "b", SHA256Hex: sha256Hex(keyB)},
 		},
 	}, nil)
 	require.NoError(t, err)
@@ -458,21 +457,20 @@ func TestPushNotificationsInlineDeliveryRetryRedactionAndIsolation(t *testing.T)
 	require.NotContains(t, recA.Body.String(), "verify-token-xyz")
 	require.NotContains(t, recA.Body.String(), "webhook-secret-123")
 
-	// Cross-caller isolation: keyB CANNOT read/list/delete keyA's push configs!
-	for _, tc := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/v1/tasks/" + taskID + "/pushNotificationConfigs/inline-hook-1"},
-		{http.MethodGet, "/v1/tasks/" + taskID + "/pushNotificationConfigs"},
-		{http.MethodDelete, "/v1/tasks/" + taskID + "/pushNotificationConfigs/inline-hook-1"},
-	} {
-		reqB := httptest.NewRequest(tc.method, tc.path, nil)
-		reqB.Header.Set("Authorization", "Bearer "+keyB)
-		recB := httptest.NewRecorder()
-		mux.ServeHTTP(recB, reqB)
-		require.Equal(t, http.StatusNotFound, recB.Code, "%s %s should return 404 for another caller", tc.method, tc.path)
-	}
+	// Unified agent auth: any valid key for this agent can read/list push configs (secrets stay redacted),
+	// while unauthenticated calls still fail with 401.
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/v1/tasks/"+taskID+"/pushNotificationConfigs/inline-hook-1", nil)
+	recUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recUnauth, reqUnauth)
+	require.Equal(t, http.StatusUnauthorized, recUnauth.Code)
+
+	reqB := httptest.NewRequest(http.MethodGet, "/v1/tasks/"+taskID+"/pushNotificationConfigs/inline-hook-1", nil)
+	reqB.Header.Set("Authorization", "Bearer "+keyB)
+	recB := httptest.NewRecorder()
+	mux.ServeHTTP(recB, reqB)
+	require.Equal(t, http.StatusOK, recB.Code, recB.Body.String())
+	require.NotContains(t, recB.Body.String(), "verify-token-xyz")
+	require.NotContains(t, recB.Body.String(), "webhook-secret-123")
 
 	// Verify per-task cap (8).
 	for i := 2; i <= maxPushConfigsPerTask; i++ {
@@ -714,7 +712,7 @@ func TestSharedEventHubAndRealtimeSubscribeCatchUp(t *testing.T) {
 		SessionsRootDir:     filepath.Join(dataRoot, "sessions"),
 		DataRootDir:         dataRoot,
 		APIKeys: []config.ShimKeyEntry{
-			{ID: "k1", Name: "a2a", SHA256Hex: sha256Hex(a2aKey), Scopes: []string{auth.ScopeA2AInvoke}},
+			{ID: "k1", Name: "a2a", SHA256Hex: sha256Hex(a2aKey)},
 		},
 	}, nil)
 	require.NoError(t, err)
@@ -895,9 +893,9 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 		SessionsRootDir:       filepath.Join(dataRoot, "sessions"),
 		DataRootDir:           dataRoot,
 		APIKeys: []config.ShimKeyEntry{
-			{ID: "key-a", Name: "caller-a", SHA256Hex: sha256Hex(a2aKeyA), Scopes: []string{auth.ScopeA2AInvoke}},
-			{ID: "key-b", Name: "caller-b", SHA256Hex: sha256Hex(a2aKeyB), Scopes: []string{auth.ScopeA2AInvoke}},
-			{ID: "key-admin", Name: "admin", SHA256Hex: sha256Hex(adminKey), Scopes: []string{auth.ScopeAgentAdmin}},
+			{ID: "key-a", Name: "caller-a", SHA256Hex: sha256Hex(a2aKeyA)},
+			{ID: "key-b", Name: "caller-b", SHA256Hex: sha256Hex(a2aKeyB)},
+			{ID: "key-admin", Name: "admin", SHA256Hex: sha256Hex(adminKey)},
 		},
 	}, nil)
 	require.NoError(t, err)
@@ -977,8 +975,8 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 
 	// -----------------------------------------------------------------------
 	// Scenario A: Caller A starts task -> INPUT_REQUIRED -> paused-context 409
-	// -> Caller B isolated (404) -> fail-closed phrases rejected (400)
-	// -> Caller A (a2a:invoke) approving gets 403 -> Admin approving succeeds!
+	// -> Unified agent auth (keyB can inspect/list; unauth gets 401)
+	// -> fail-closed phrases rejected (400) -> authenticated caller approving succeeds!
 	// -----------------------------------------------------------------------
 	code, body := postSend(a2aKeyA, map[string]any{
 		"message": map[string]any{
@@ -1012,13 +1010,20 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 	require.Equal(t, http.StatusConflict, conflictCode, string(conflictBody))
 	require.Contains(t, string(conflictBody), taskID)
 
-	// Cross-caller isolation: keyB cannot see, cancel, or resume keyA's task!
+	// Unified agent auth: any valid credential for this agent can inspect & list tasks,
+	// while unauthenticated calls are rejected with 401.
+	reqGetUnauth, _ := http.NewRequest(http.MethodGet, live.URL+"/v1/tasks/"+taskID, nil)
+	respGetUnauth, err := http.DefaultClient.Do(reqGetUnauth)
+	require.NoError(t, err)
+	respGetUnauth.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, respGetUnauth.StatusCode)
+
 	reqGetB, _ := http.NewRequest(http.MethodGet, live.URL+"/v1/tasks/"+taskID, nil)
 	reqGetB.Header.Set("Authorization", "Bearer "+a2aKeyB)
 	respGetB, err := http.DefaultClient.Do(reqGetB)
 	require.NoError(t, err)
 	respGetB.Body.Close()
-	require.Equal(t, http.StatusNotFound, respGetB.StatusCode)
+	require.Equal(t, http.StatusOK, respGetB.StatusCode)
 
 	reqListB, _ := http.NewRequest(http.MethodGet, live.URL+"/v1/tasks", nil)
 	reqListB.Header.Set("Authorization", "Bearer "+a2aKeyB)
@@ -1026,12 +1031,7 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 	require.NoError(t, err)
 	listBBytes, _ := io.ReadAll(respListB.Body)
 	respListB.Body.Close()
-	require.NotContains(t, string(listBBytes), taskID, "ListTasks must isolate tasks by owner")
-
-	resumeBCode, _ := postSend(a2aKeyB, map[string]any{
-		"message": map[string]any{"role": "ROLE_USER", "taskId": taskID, "parts": []map[string]any{{"text": "reject"}}},
-	})
-	require.Equal(t, http.StatusNotFound, resumeBCode)
+	require.Contains(t, string(listBBytes), taskID, "ListTasks should return all tasks for this agent")
 
 	// Webhook must have received INPUT_REQUIRED.
 	require.Eventually(t, func() bool {
@@ -1060,18 +1060,12 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, badCode, "parts=%v body=%s", badParts, string(badBody))
 	}
 
-	// Security boundary: non-admin a2a:invoke caller CANNOT approve ("once"/"always") escalated permissions -> 403!
-	forbidCode, forbidBody := postSend(a2aKeyA, map[string]any{
-		"message": map[string]any{"role": "ROLE_USER", "taskId": taskID, "parts": []map[string]any{{"text": "once"}}},
-	})
-	require.Equal(t, http.StatusForbidden, forbidCode, string(forbidBody))
-	require.Contains(t, string(forbidBody), "PERMISSION_DENIED")
-
+	// Still paused after invalid approval payloads.
 	stillPaused, ok := h.state.GetTask(taskID)
 	require.True(t, ok)
 	require.Equal(t, StateInputRequired, stillPaused.Status.State)
 
-	// Admin caller resumes via streaming SendStreamingMessage with "yes, go ahead" -> succeeds & completes!
+	// Any valid agent credential (e.g. a2aKeyA) can approve & resume via streaming SendStreamingMessage!
 	go func() {
 		require.Eventually(t, func() bool {
 			mockOC.mu.Lock()
@@ -1086,7 +1080,7 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 		"message": map[string]any{"role": "ROLE_USER", "taskId": taskID, "parts": []map[string]any{{"text": "yes, go ahead"}}},
 	})
 	sReq, _ := http.NewRequest(http.MethodPost, live.URL+"/v1/message:stream", bytes.NewReader(streamPayload))
-	sReq.Header.Set("Authorization", "Bearer "+adminKey)
+	sReq.Header.Set("Authorization", "Bearer "+a2aKeyA)
 	sReq.Header.Set("Content-Type", "application/json")
 	sResp, err := http.DefaultClient.Do(sReq)
 	require.NoError(t, err)
@@ -1131,7 +1125,7 @@ func TestInputRequiredAuthzMultiPermFailClosedAndPausedContext(t *testing.T) {
 	require.Equal(t, RoleAgent, finalTask.History[len(finalTask.History)-1].Role)
 
 	// -----------------------------------------------------------------------
-	// Scenario B: Non-admin a2a:invoke owner MAY safely "reject" their own paused task!
+	// Scenario B: Authenticated caller rejects paused task with reason!
 	// -----------------------------------------------------------------------
 	codeRej, bodyRej := postSend(a2aKeyA, map[string]any{
 		"message": map[string]any{"role": "ROLE_USER", "parts": []map[string]any{{"text": "Owner reject test"}}},

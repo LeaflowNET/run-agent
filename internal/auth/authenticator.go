@@ -24,37 +24,6 @@ type Identity struct {
 	UserID    string
 	ProjectID string
 	AgentID   string
-	Scopes    []string
-}
-
-func (id *Identity) IsAdmin() bool {
-	if id == nil {
-		return false
-	}
-	return HasScope(id.Scopes, ScopeAgentAdmin)
-}
-
-func (id *Identity) OwnerID() string {
-	if id == nil {
-		return ""
-	}
-	if id.KeyID != "" {
-		return "key:" + id.KeyID
-	}
-	if id.UserID != "" {
-		return "user:" + id.UserID
-	}
-	return ""
-}
-
-func (id *Identity) CanAccessOwner(owner string) bool {
-	if id == nil {
-		return false
-	}
-	if id.IsAdmin() || owner == "" {
-		return true
-	}
-	return id.OwnerID() != "" && id.OwnerID() == owner
 }
 
 type parsedAPIKey struct {
@@ -62,7 +31,6 @@ type parsedAPIKey struct {
 	Name      string
 	KeyPrefix string
 	Hash      [32]byte
-	Scopes    []string
 	ExpiresAt int64
 }
 
@@ -121,16 +89,11 @@ func (a *Authenticator) compiled() *compiledAuthState {
 		}
 		var hashArr [32]byte
 		copy(hashArr[:], rawHash)
-		scopes := k.Scopes
-		if len(scopes) == 0 {
-			scopes = []string{ScopeA2AInvoke}
-		}
 		keys = append(keys, parsedAPIKey{
 			ID:        k.ID,
 			Name:      k.Name,
 			KeyPrefix: k.KeyPrefix,
 			Hash:      hashArr,
-			Scopes:    scopes,
 			ExpiresAt: k.ExpiresAt,
 		})
 	}
@@ -143,9 +106,9 @@ func (a *Authenticator) compiled() *compiledAuthState {
 	return next
 }
 
-// Authenticate verifies Authorization: Bearer or X-API-Key credentials and enforces requiredScope.
+// Authenticate verifies Authorization: Bearer or X-API-Key credentials.
 // Returns (identity, 0, "") on success or (nil, httpStatus, message) on failure.
-func (a *Authenticator) Authenticate(r *http.Request, requiredScope string) (*Identity, int, string) {
+func (a *Authenticator) Authenticate(r *http.Request) (*Identity, int, string) {
 	st := a.compiled()
 	if st == nil {
 		return nil, http.StatusServiceUnavailable, "agent shim configuration unavailable"
@@ -184,16 +147,12 @@ func (a *Authenticator) Authenticate(r *http.Request, requiredScope string) (*Id
 		if matched.ExpiresAt > 0 && nowUnix > matched.ExpiresAt {
 			return nil, http.StatusUnauthorized, "agent API key expired"
 		}
-		if requiredScope != "" && !HasScope(matched.Scopes, requiredScope) {
-			return nil, http.StatusForbidden, "insufficient scope for this endpoint"
-		}
 		return &Identity{
 			Method:    "api_key",
 			KeyID:     matched.ID,
 			KeyName:   matched.Name,
 			ProjectID: st.snap.Config.ProjectID,
 			AgentID:   st.snap.Config.AgentID,
-			Scopes:    matched.Scopes,
 		}, 0, ""
 	}
 
@@ -201,11 +160,9 @@ func (a *Authenticator) Authenticate(r *http.Request, requiredScope string) (*Id
 	if st.verifier == nil {
 		return nil, http.StatusUnauthorized, "session token verification not configured"
 	}
-	claims, err := st.verifier.Verify(token, st.snap.Config.AgentID, requiredScope)
+	claims, err := st.verifier.Verify(token, st.snap.Config.AgentID)
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrScopeMismatch):
-			return nil, http.StatusForbidden, "insufficient scope for this endpoint"
 		case errors.Is(err, ErrExpiredToken):
 			return nil, http.StatusUnauthorized, "session token expired"
 		case errors.Is(err, ErrAgentMismatch):
@@ -219,7 +176,6 @@ func (a *Authenticator) Authenticate(r *http.Request, requiredScope string) (*Id
 		UserID:    claims.UserID,
 		ProjectID: claims.ProjectID,
 		AgentID:   claims.AgentID,
-		Scopes:    claims.Scopes,
 	}, 0, ""
 }
 

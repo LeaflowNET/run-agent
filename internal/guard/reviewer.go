@@ -462,8 +462,12 @@ func parseReviewVerdict(raw string) (decision, reason string, ok bool) {
 		return "", "", false
 	}
 	reason = strings.TrimSpace(parsed.Reason)
-	if len(reason) > 240 {
-		reason = reason[:240]
+	if runes := []rune(reason); len(runes) > 480 {
+		cut := string(runes[:480])
+		if sp := strings.LastIndexAny(cut, " \t，。.;"); sp > 360 {
+			cut = strings.TrimSpace(cut[:sp])
+		}
+		reason = cut + "…"
 	}
 	return dec, reason, true
 }

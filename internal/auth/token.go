@@ -1,5 +1,5 @@
 // Package auth implements dual offline Bearer authentication (Agent API keys +
-// stateless Ed25519 signed session tokens), caller Identity, and scope enforcement.
+// stateless Ed25519 signed session tokens) and caller Identity verification.
 package auth
 
 import (
@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -17,8 +16,8 @@ import (
 )
 
 const (
-	ScopeA2AInvoke  = "a2a:invoke"
-	ScopeAgentAdmin = "agent:admin"
+	// DefaultScope is the single uniform OAuth 2.0 scope advertised for RFC 6749/9728 compatibility.
+	DefaultScope = "agent"
 
 	CurrentVersion = 1
 	DefaultTTL     = 15 * time.Minute
@@ -34,57 +33,8 @@ var (
 	ErrMalformedToken   = errors.New("auth: malformed token")
 	ErrInvalidSignature = errors.New("auth: invalid signature")
 	ErrExpiredToken     = errors.New("auth: token expired")
-	ErrScopeMismatch    = errors.New("auth: insufficient scope")
 	ErrAgentMismatch    = errors.New("auth: token agent mismatch")
-	ErrInvalidScope     = errors.New("auth: invalid scope")
 )
-
-// IsValidScope reports whether scope is an allowed Agent session/API-key scope.
-func IsValidScope(scope string) bool {
-	switch scope {
-	case ScopeA2AInvoke, ScopeAgentAdmin:
-		return true
-	default:
-		return false
-	}
-}
-
-// NormalizeScopes validates, deduplicates, and canonicalizes a non-empty scope list.
-func NormalizeScopes(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, ErrInvalidScope
-	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		trimmed := strings.TrimSpace(s)
-		if !IsValidScope(trimmed) {
-			return nil, fmt.Errorf("%w: %q", ErrInvalidScope, s)
-		}
-		if _, dup := seen[trimmed]; dup {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	if len(out) == 0 {
-		return nil, ErrInvalidScope
-	}
-	return out, nil
-}
-
-// HasScope reports whether granted satisfies required (agent:admin implies a2a:invoke).
-func HasScope(granted []string, required string) bool {
-	if required == "" {
-		return true
-	}
-	for _, s := range granted {
-		if s == required || s == ScopeAgentAdmin {
-			return true
-		}
-	}
-	return false
-}
 
 // Claims are the signed authorization assertions embedded in a short-lived Agent session token.
 type Claims struct {
@@ -93,7 +43,7 @@ type Claims struct {
 	UserID    string   `json:"sub,omitempty"`
 	ProjectID string   `json:"pid"`
 	AgentID   string   `json:"aid"`
-	Scopes    []string `json:"scp"`
+	Scopes    []string `json:"scp,omitempty"`
 	IssuedAt  int64    `json:"iat"`
 	ExpiresAt int64    `json:"exp"`
 }
@@ -103,7 +53,6 @@ type MintInput struct {
 	UserID    string
 	ProjectID string
 	AgentID   string
-	Scopes    []string
 	TTL       time.Duration
 }
 
@@ -166,10 +115,6 @@ func (s *Signer) Mint(in MintInput) (string, Claims, error) {
 	if s == nil || len(s.priv) != ed25519.PrivateKeySize {
 		return "", Claims{}, ErrInvalidKey
 	}
-	scopes, err := NormalizeScopes(in.Scopes)
-	if err != nil {
-		return "", Claims{}, err
-	}
 	projectID := strings.TrimSpace(in.ProjectID)
 	agentID := strings.TrimSpace(in.AgentID)
 	if projectID == "" || agentID == "" {
@@ -189,7 +134,7 @@ func (s *Signer) Mint(in MintInput) (string, Claims, error) {
 		UserID:    strings.TrimSpace(in.UserID),
 		ProjectID: projectID,
 		AgentID:   agentID,
-		Scopes:    slices.Clone(scopes),
+		Scopes:    []string{DefaultScope},
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(ttl).Unix(),
 	}
@@ -218,8 +163,8 @@ func NewVerifierFromBase64(b64 string) (*Verifier, error) {
 	}, nil
 }
 
-// Verify cryptographically authenticates token and enforces expiration, agent binding, and optional scope.
-func (v *Verifier) Verify(token, expectedAgentID, requiredScope string) (*Claims, error) {
+// Verify cryptographically authenticates token and enforces expiration and agent binding.
+func (v *Verifier) Verify(token, expectedAgentID string) (*Claims, error) {
 	if v == nil || len(v.pub) != ed25519.PublicKeySize {
 		return nil, ErrInvalidKey
 	}
@@ -268,12 +213,6 @@ func (v *Verifier) Verify(token, expectedAgentID, requiredScope string) (*Claims
 	}
 	if strings.TrimSpace(expectedAgentID) == "" || claims.AgentID != expectedAgentID {
 		return nil, ErrAgentMismatch
-	}
-	if _, err := NormalizeScopes(claims.Scopes); err != nil {
-		return nil, ErrScopeMismatch
-	}
-	if requiredScope != "" && !HasScope(claims.Scopes, requiredScope) {
-		return nil, ErrScopeMismatch
 	}
 	return &claims, nil
 }

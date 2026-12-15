@@ -67,7 +67,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})
 		return
 	}
-	if _, status, msg := p.auth.Authenticate(r, auth.ScopeAgentAdmin); status != 0 {
+	if _, status, msg := p.auth.Authenticate(r); status != 0 {
 		p.auth.WriteError(w, r, status, msg)
 		return
 	}

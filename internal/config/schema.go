@@ -43,12 +43,11 @@ type A2ASkill struct {
 // ShimKeyEntry holds non-sensitive public verification metadata for one active Agent API key
 // injected into /etc/leaflow-agent/shim.json (plaintext keys are never written to disk or DB).
 type ShimKeyEntry struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name,omitempty"`
-	KeyPrefix string   `json:"key_prefix,omitempty"`
-	SHA256Hex string   `json:"sha256_hex"`
-	Scopes    []string `json:"scopes"`
-	ExpiresAt int64    `json:"expires_at,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	KeyPrefix string `json:"key_prefix,omitempty"`
+	SHA256Hex string `json:"sha256_hex"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
 // ShimConfig is rendered by Run's control plane to /etc/leaflow-agent/shim.json via Pod.MountFiles

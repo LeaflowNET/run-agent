@@ -369,7 +369,6 @@ func TestA2AFormQuestionPauseAndResume(t *testing.T) {
 				Name:      "invoke",
 				KeyPrefix: "lfag_live_form",
 				SHA256Hex: sha256Hex(invokeKey),
-				Scopes:    []string{auth.ScopeA2AInvoke},
 			},
 		},
 		ConfigGeneration: 1,
@@ -434,7 +433,7 @@ func TestA2AFormQuestionPauseAndResume(t *testing.T) {
 	})
 	require.Equal(t, http.StatusConflict, resp409.StatusCode)
 
-	// 3. Regular a2a:invoke caller CAN answer the form (no agent:admin required!) by picking option "2" ("取消").
+	// 3. Authenticated caller answers the form by picking option "2" ("取消").
 	respResume, bodyResume := sendReq(map[string]any{
 		"message": map[string]any{
 			"role":      "ROLE_USER",

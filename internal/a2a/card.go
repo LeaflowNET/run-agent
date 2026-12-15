@@ -20,7 +20,7 @@ func (h *Handler) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(snap.Config.CardVisibility, "authenticated") {
-		if _, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke); status != 0 {
+		if _, status, msg := h.auth.Authenticate(r); status != 0 {
 			h.auth.WriteError(w, r, status, msg)
 			return
 		}
@@ -39,7 +39,7 @@ func (h *Handler) handleExtendedAgentCard(w http.ResponseWriter, r *http.Request
 		writeRESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
-	if _, status, msg := h.auth.Authenticate(r, auth.ScopeA2AInvoke); status != 0 {
+	if _, status, msg := h.auth.Authenticate(r); status != 0 {
 		h.auth.WriteError(w, r, status, msg)
 		return
 	}
@@ -67,7 +67,7 @@ func (h *Handler) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resource":                 baseURL,
 		"authorization_servers":    []string{issuer},
-		"scopes_supported":         []string{auth.ScopeA2AInvoke, auth.ScopeAgentAdmin},
+		"scopes_supported":         []string{auth.DefaultScope},
 		"bearer_methods_supported": []string{"header"},
 	})
 }
@@ -145,8 +145,7 @@ func buildAgentCard(cfg config.ShimConfig, r *http.Request, extended bool) map[s
 						"tokenUrl":         issuer + "/oauth/token",
 						"pkceRequired":     true,
 						"scopes": map[string]string{
-							auth.ScopeA2AInvoke:  "Invoke A2A protocol endpoints",
-							auth.ScopeAgentAdmin: "Manage OpenCode Harness sessions and tools",
+							auth.DefaultScope: "Access this managed agent",
 						},
 					},
 				},
@@ -155,7 +154,7 @@ func buildAgentCard(cfg config.ShimConfig, r *http.Request, extended bool) map[s
 		securityRequirements = append(securityRequirements, map[string]any{
 			"schemes": map[string]any{
 				"oauth2Auth": map[string]any{
-					"list": []string{auth.ScopeA2AInvoke},
+					"list": []string{auth.DefaultScope},
 				},
 			},
 		})
