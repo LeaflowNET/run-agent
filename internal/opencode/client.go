@@ -503,3 +503,128 @@ func (c *Client) GenerateSessionText(ctx context.Context, sessionID, prompt stri
 	}
 	return wrap.Data.Text, nil
 }
+
+// FormOption mirrors OpenCode v2's Form.Option.
+type FormOption struct {
+	Value       string `json:"value"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// FormWhen mirrors OpenCode v2's Form.When visibility condition.
+type FormWhen struct {
+	Key   string `json:"key"`
+	Op    string `json:"op"`
+	Value any    `json:"value"`
+}
+
+// FormField mirrors OpenCode v2's Form.Field union (string, number, integer, boolean, multiselect, external).
+type FormField struct {
+	Key         string       `json:"key"`
+	Type        string       `json:"type"`
+	Title       string       `json:"title,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Required    bool         `json:"required,omitempty"`
+	Hidden      bool         `json:"hidden,omitempty"`
+	When        []FormWhen   `json:"when,omitempty"`
+	Format      string       `json:"format,omitempty"`
+	MinLength   *int         `json:"minLength,omitempty"`
+	MaxLength   *int         `json:"maxLength,omitempty"`
+	Pattern     string       `json:"pattern,omitempty"`
+	Placeholder string       `json:"placeholder,omitempty"`
+	Default     any          `json:"default,omitempty"`
+	Options     []FormOption `json:"options,omitempty"`
+	Custom      bool         `json:"custom,omitempty"`
+	Minimum     *float64     `json:"minimum,omitempty"`
+	Maximum     *float64     `json:"maximum,omitempty"`
+	MinItems    *int         `json:"minItems,omitempty"`
+	MaxItems    *int         `json:"maxItems,omitempty"`
+	URL         string       `json:"url,omitempty"`
+}
+
+// FormInfo mirrors OpenCode v2's Form.Info payload (used by the built-in question tool and MCP elicitations).
+type FormInfo struct {
+	ID        string         `json:"id"`
+	SessionID string         `json:"sessionID"`
+	Title     string         `json:"title"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	Fields    []FormField    `json:"fields"`
+}
+
+// ListSessionForms queries GET /api/session/{sessionID}/form for pending forms on a session.
+func (c *Client) ListSessionForms(ctx context.Context, sessionID string) ([]FormInfo, error) {
+	path := fmt.Sprintf("/api/session/%s/form", url.PathEscape(sessionID))
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("opencode list forms failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var wrap struct {
+		Data []FormInfo `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &wrap); err != nil {
+		return nil, fmt.Errorf("decode opencode forms: %w", err)
+	}
+	return wrap.Data, nil
+}
+
+// ErrInvalidFormAnswer is returned when OpenCode rejects a form answer with HTTP 400.
+var ErrInvalidFormAnswer = fmt.Errorf("opencode invalid form answer")
+
+// ReplyForm submits answers to a pending OpenCode v2 form (POST /api/session/{sessionID}/form/{formID}/reply).
+func (c *Client) ReplyForm(ctx context.Context, sessionID, formID string, answer map[string]any) error {
+	if answer == nil {
+		answer = map[string]any{}
+	}
+	path := fmt.Sprintf("/api/session/%s/form/%s/reply", url.PathEscape(sessionID), url.PathEscape(formID))
+	req, err := c.newRequest(ctx, http.MethodPost, path, map[string]any{
+		"answer": answer,
+	})
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode == http.StatusBadRequest {
+		return fmt.Errorf("%w (HTTP 400): %s", ErrInvalidFormAnswer, strings.TrimSpace(string(raw)))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("opencode reply form failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// CancelForm dismisses a pending OpenCode v2 form (DELETE /api/session/{sessionID}/form/{formID}).
+// When message is non-empty, OpenCode returns it as tool feedback to the model instead of hard-aborting the turn.
+func (c *Client) CancelForm(ctx context.Context, sessionID, formID, message string) error {
+	path := fmt.Sprintf("/api/session/%s/form/%s", url.PathEscape(sessionID), url.PathEscape(formID))
+	if trimmed := strings.TrimSpace(message); trimmed != "" {
+		path += "?message=" + url.QueryEscape(trimmed)
+	}
+	req, err := c.newRequest(ctx, http.MethodDelete, path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("opencode cancel form failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}

@@ -1074,7 +1074,7 @@ func mapResumeError(err error) error {
 	switch {
 	case errors.Is(err, errApprovalRequiresAdmin):
 		return &requestError{httpStatus: http.StatusForbidden, rpcCode: -32004, grpcStatus: "PERMISSION_DENIED", reason: "PERMISSION_DENIED", message: err.Error()}
-	case errors.Is(err, errInvalidApprovalReply), errors.Is(err, errTaskContextMismatch):
+	case errors.Is(err, errInvalidApprovalReply), errors.Is(err, errInvalidFormReply), errors.Is(err, errTaskContextMismatch):
 		return &requestError{httpStatus: http.StatusBadRequest, rpcCode: -32602, grpcStatus: "INVALID_ARGUMENT", reason: "INVALID_PARAMS", message: err.Error()}
 	case errors.Is(err, errTaskAlreadyRunning):
 		return &requestError{httpStatus: http.StatusConflict, rpcCode: -32602, grpcStatus: "ALREADY_EXISTS", reason: "INVALID_PARAMS", message: err.Error()}
@@ -1094,9 +1094,9 @@ func (h *Handler) checkContextNotPaused(ident *auth.Identity, contextID string) 
 	if !paused {
 		return nil
 	}
-	msg := fmt.Sprintf("context %q currently has a task waiting for approval; resume or cancel it before starting a new task", ctxID)
+	msg := fmt.Sprintf("context %q currently has a task waiting for input; resume or cancel it before starting a new task", ctxID)
 	if h.canAccessTask(ident, pausedTaskID) {
-		msg = fmt.Sprintf("context %q currently has task %q waiting for approval (TASK_STATE_INPUT_REQUIRED); resume or cancel it first", ctxID, pausedTaskID)
+		msg = fmt.Sprintf("context %q currently has task %q waiting for input (TASK_STATE_INPUT_REQUIRED); resume or cancel it first", ctxID, pausedTaskID)
 	}
 	return &requestError{httpStatus: http.StatusConflict, rpcCode: -32602, grpcStatus: "FAILED_PRECONDITION", reason: "INVALID_PARAMS", message: msg}
 }

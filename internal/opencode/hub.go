@@ -21,6 +21,9 @@ var hubEventTypes = []string{
 	"session.step.failed",
 	"permission.asked",
 	"permission.replied",
+	"form.created",
+	"form.replied",
+	"form.cancelled",
 }
 
 // HubEvent is a decoded, typed event dispatched from EventHub to a session listener.
@@ -33,6 +36,8 @@ type HubEvent struct {
 	PermReq      *PermissionRequest
 	PermReplyID  string
 	PermDecision string
+	FormReq      *FormInfo
+	FormReplyID  string
 	Disconnect   error
 }
 
@@ -51,10 +56,11 @@ type hubConnectAttempt struct {
 // across all concurrently active sessions in O(1) by sessionID, and closes the stream
 // after a short idle grace period when no sessions are attached (0 idle sockets/goroutines).
 type EventHub struct {
-	client      *Client
-	logger      *slog.Logger
-	idleGrace   time.Duration
-	permReplyCb func(sessionID, requestID, decision string)
+	client        *Client
+	logger        *slog.Logger
+	idleGrace     time.Duration
+	permReplyCb   func(sessionID, requestID, decision string)
+	formSettledCb func(sessionID, formID, evType string)
 
 	mu           sync.RWMutex
 	closed       bool
@@ -68,7 +74,13 @@ type EventHub struct {
 	wg           sync.WaitGroup
 }
 
-func NewEventHub(client *Client, idleGrace time.Duration, logger *slog.Logger, permReplyCb func(sessionID, requestID, decision string)) *EventHub {
+func NewEventHub(
+	client *Client,
+	idleGrace time.Duration,
+	logger *slog.Logger,
+	permReplyCb func(sessionID, requestID, decision string),
+	formSettledCb func(sessionID, formID, evType string),
+) *EventHub {
 	if idleGrace <= 0 {
 		idleGrace = DefaultEventHubIdleGrace
 	}
@@ -76,11 +88,12 @@ func NewEventHub(client *Client, idleGrace time.Duration, logger *slog.Logger, p
 		logger = slog.Default()
 	}
 	return &EventHub{
-		client:      client,
-		logger:      logger,
-		idleGrace:   idleGrace,
-		permReplyCb: permReplyCb,
-		sessions:    make(map[string]SessionListener),
+		client:        client,
+		logger:        logger,
+		idleGrace:     idleGrace,
+		permReplyCb:   permReplyCb,
+		formSettledCb: formSettledCb,
+		sessions:      make(map[string]SessionListener),
 	}
 }
 
@@ -330,6 +343,50 @@ func (h *EventHub) dispatch(ev *Event) {
 		}
 		if h.permReplyCb != nil {
 			h.permReplyCb(rep.SessionID, rep.RequestID, rep.Decision)
+		}
+
+	case "form.created":
+		var payload struct {
+			Form FormInfo `json:"form"`
+		}
+		if json.Unmarshal(ev.Data, &payload) != nil || payload.Form.ID == "" || payload.Form.SessionID == "" {
+			return
+		}
+		h.mu.RLock()
+		l := h.sessions[payload.Form.SessionID]
+		h.mu.RUnlock()
+		if l != nil {
+			formCopy := payload.Form
+			l.OnOpenCodeEvent(HubEvent{
+				Type:      ev.Type,
+				SessionID: payload.Form.SessionID,
+				FormReq:   &formCopy,
+			})
+		}
+
+	case "form.replied", "form.cancelled":
+		var rep struct {
+			ID        string `json:"id"`
+			SessionID string `json:"sessionID"`
+		}
+		if json.Unmarshal(ev.Data, &rep) != nil || rep.ID == "" {
+			return
+		}
+		if rep.SessionID != "" {
+			h.mu.RLock()
+			l := h.sessions[rep.SessionID]
+			h.mu.RUnlock()
+			if l != nil {
+				l.OnOpenCodeEvent(HubEvent{
+					Type:        ev.Type,
+					SessionID:   rep.SessionID,
+					FormReplyID: rep.ID,
+				})
+				return
+			}
+		}
+		if h.formSettledCb != nil {
+			h.formSettledCb(rep.SessionID, rep.ID, ev.Type)
 		}
 
 	default:

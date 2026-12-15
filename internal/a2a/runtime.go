@@ -32,6 +32,7 @@ var (
 	errTaskAlreadyRunning    = errors.New("task is already running")
 	errTaskContextMismatch   = errors.New("message contextId does not match existing task contextId")
 	errInvalidApprovalReply  = errors.New("unrecognized approval reply")
+	errInvalidFormReply      = errors.New("invalid form reply")
 	errApprovalRequiresAdmin = errors.New("approving escalated permissions requires agent:admin scope (reply \"reject\" to decline or approve from the Console)")
 )
 
@@ -64,7 +65,7 @@ type Runtime struct {
 	closed      bool
 	runners     map[string]*taskRunner
 	bySession   map[string]*taskRunner
-	byPermReq   map[string]*taskRunner
+	byInputReq  map[string]*taskRunner
 	pausedByCtx map[string]string
 	evictTimer  map[string]*time.Timer
 	wg          sync.WaitGroup
@@ -97,11 +98,11 @@ func newRuntime(
 		ctxLocks:     make(map[string]*ctxLockEntry),
 		runners:      make(map[string]*taskRunner),
 		bySession:    make(map[string]*taskRunner),
-		byPermReq:    make(map[string]*taskRunner),
+		byInputReq:   make(map[string]*taskRunner),
 		pausedByCtx:  make(map[string]string),
 		evictTimer:   make(map[string]*time.Timer),
 	}
-	rt.hub = opencode.NewEventHub(oc, idleGrace, logger, rt.handlePermissionRepliedFallback)
+	rt.hub = opencode.NewEventHub(oc, idleGrace, logger, rt.handlePermissionRepliedFallback, rt.handleFormSettledFallback)
 	return rt
 }
 
@@ -213,7 +214,7 @@ func (rt *Runtime) createRunner(cfg config.ShimConfig, task *Task, initialMsg Me
 		runCancel:        runCancel,
 		task:             cloneTask(task),
 		artifactID:       "art_" + uuid.Must(uuid.NewV7()).String(),
-		pendingByID:      make(map[string]*pendingPermEntry),
+		pendingByID:      make(map[string]*pendingInputEntry),
 		extRepliedDuring: make(map[string]struct{}),
 		doneCh:           make(chan struct{}),
 		stateChangedCh:   make(chan struct{}),
@@ -289,23 +290,23 @@ func (rt *Runtime) unbindSession(sessionID string, r *taskRunner) {
 	rt.mu.Unlock()
 }
 
-func (rt *Runtime) bindPermission(reqID string, r *taskRunner) {
+func (rt *Runtime) bindPendingInput(reqID string, r *taskRunner) {
 	if reqID == "" {
 		return
 	}
 	rt.mu.Lock()
-	rt.byPermReq[reqID] = r
+	rt.byInputReq[reqID] = r
 	rt.mu.Unlock()
 }
 
-func (rt *Runtime) unbindPermissions(reqIDs []string, r *taskRunner) {
+func (rt *Runtime) unbindPendingInputs(reqIDs []string, r *taskRunner) {
 	if len(reqIDs) == 0 {
 		return
 	}
 	rt.mu.Lock()
 	for _, reqID := range reqIDs {
-		if rt.byPermReq[reqID] == r {
-			delete(rt.byPermReq, reqID)
+		if rt.byInputReq[reqID] == r {
+			delete(rt.byInputReq, reqID)
 		}
 	}
 	rt.mu.Unlock()
@@ -371,7 +372,7 @@ func (rt *Runtime) handlePermissionRepliedFallback(sessionID, requestID, decisio
 		return
 	}
 	rt.mu.RLock()
-	r := rt.byPermReq[requestID]
+	r := rt.byInputReq[requestID]
 	if r == nil && sessionID != "" {
 		r = rt.bySession[sessionID]
 	}
@@ -382,6 +383,25 @@ func (rt *Runtime) handlePermissionRepliedFallback(sessionID, requestID, decisio
 			SessionID:    sessionID,
 			PermReplyID:  requestID,
 			PermDecision: decision,
+		})
+	}
+}
+
+func (rt *Runtime) handleFormSettledFallback(sessionID, formID, evType string) {
+	if rt == nil || formID == "" {
+		return
+	}
+	rt.mu.RLock()
+	r := rt.byInputReq[formID]
+	if r == nil && sessionID != "" {
+		r = rt.bySession[sessionID]
+	}
+	rt.mu.RUnlock()
+	if r != nil {
+		r.OnOpenCodeEvent(opencode.HubEvent{
+			Type:        evType,
+			SessionID:   sessionID,
+			FormReplyID: formID,
 		})
 	}
 }
@@ -412,8 +432,16 @@ func (rt *Runtime) Close() {
 // Per-Task Runner & Subscriber Fan-Out Broker
 // ---------------------------------------------------------------------------
 
-type pendingPermEntry struct {
-	req    opencode.PermissionRequest
+const (
+	pendingKindPermission = "permission"
+	pendingKindForm       = "form"
+)
+
+type pendingInputEntry struct {
+	kind   string
+	id     string
+	perm   opencode.PermissionRequest
+	form   opencode.FormInfo
 	reason string
 	source string
 }
@@ -454,7 +482,7 @@ type taskRunner struct {
 	paused           bool
 	resuming         bool
 	pendingOrder     []string
-	pendingByID      map[string]*pendingPermEntry
+	pendingByID      map[string]*pendingInputEntry
 	extRepliedDuring map[string]struct{}
 	finished         bool
 	doneCh           chan struct{}
@@ -641,28 +669,43 @@ func (r *taskRunner) transitionWorkingLocked(nowTS string, skip *taskSubscriber)
 	return cloneTask(r.task)
 }
 
-func (r *taskRunner) applyPendingStatusLocked(entry *pendingPermEntry, nowTS string) *Task {
+func (r *taskRunner) applyPendingStatusLocked(entry *pendingInputEntry, nowTS string) *Task {
 	if r.task.Metadata == nil {
 		r.task.Metadata = map[string]any{}
 	}
-	r.task.Metadata["pending_permission_id"] = entry.req.ID
-	r.task.Metadata["pending_permission_action"] = entry.req.Action
-	r.task.Metadata["pending_permission_count"] = len(r.pendingOrder)
+	r.clearPendingMetaLocked()
+	r.task.Metadata["pending_input_type"] = entry.kind
+	r.task.Metadata["pending_input_count"] = len(r.pendingOrder)
 
-	summary := buildPermissionPromptSummary(entry.req, entry.reason)
-	permData := map[string]any{
-		"type":              "permission_request",
-		"request_id":        entry.req.ID,
-		"session_id":        entry.req.SessionID,
-		"action":            entry.req.Action,
-		"resources":         append([]string(nil), entry.req.Resources...),
-		"reason":            entry.reason,
-		"source":            entry.source,
-		"allowed_decisions": []string{"once", "always", "reject"},
+	var summary string
+	var dataPart map[string]any
+	if entry.kind == pendingKindForm {
+		r.task.Metadata["pending_form_id"] = entry.form.ID
+		if strings.TrimSpace(entry.form.Title) != "" {
+			r.task.Metadata["pending_form_title"] = entry.form.Title
+		}
+		summary = buildFormPromptSummary(entry.form)
+		dataPart = buildFormDataPart(entry.form)
+	} else {
+		r.task.Metadata["pending_permission_id"] = entry.perm.ID
+		r.task.Metadata["pending_permission_action"] = entry.perm.Action
+		r.task.Metadata["pending_permission_count"] = len(r.pendingOrder)
+		summary = buildPermissionPromptSummary(entry.perm, entry.reason)
+		dataPart = map[string]any{
+			"type":              "permission_request",
+			"request_id":        entry.perm.ID,
+			"session_id":        entry.perm.SessionID,
+			"action":            entry.perm.Action,
+			"resources":         append([]string(nil), entry.perm.Resources...),
+			"reason":            entry.reason,
+			"source":            entry.source,
+			"allowed_decisions": []string{"once", "always", "reject"},
+		}
+		if len(entry.perm.Metadata) > 0 {
+			dataPart["metadata"] = cloneAnyMap(entry.perm.Metadata)
+		}
 	}
-	if len(entry.req.Metadata) > 0 {
-		permData["metadata"] = cloneAnyMap(entry.req.Metadata)
-	}
+
 	statusMsg := &Message{
 		MessageID: "msg_" + uuid.Must(uuid.NewV7()).String(),
 		Role:      RoleAgent,
@@ -671,7 +714,7 @@ func (r *taskRunner) applyPendingStatusLocked(entry *pendingPermEntry, nowTS str
 		Parts: []Part{
 			NewTextPart(summary),
 			{
-				Data:      permData,
+				Data:      dataPart,
 				MediaType: "application/json",
 			},
 		},
@@ -713,10 +756,29 @@ func (r *taskRunner) clearPendingMetaLocked() {
 		delete(r.task.Metadata, "pending_permission_id")
 		delete(r.task.Metadata, "pending_permission_action")
 		delete(r.task.Metadata, "pending_permission_count")
+		delete(r.task.Metadata, "pending_form_id")
+		delete(r.task.Metadata, "pending_form_title")
+		delete(r.task.Metadata, "pending_input_type")
+		delete(r.task.Metadata, "pending_input_count")
 	}
 }
 
-func (r *taskRunner) pauseForPermission(req opencode.PermissionRequest, reason, source string) bool {
+func (r *taskRunner) updatePendingCountMetaLocked() {
+	if r.task.Metadata == nil {
+		r.task.Metadata = map[string]any{}
+	}
+	r.task.Metadata["pending_input_count"] = len(r.pendingOrder)
+	if len(r.pendingOrder) > 0 {
+		if front := r.pendingByID[r.pendingOrder[0]]; front != nil && front.kind == pendingKindPermission {
+			r.task.Metadata["pending_permission_count"] = len(r.pendingOrder)
+		}
+	}
+}
+
+func (r *taskRunner) pauseForPendingInput(entry *pendingInputEntry) bool {
+	if entry == nil || entry.id == "" {
+		return false
+	}
 	nowTS := formatTimestamp(r.runtime.now())
 
 	r.mu.Lock()
@@ -724,37 +786,47 @@ func (r *taskRunner) pauseForPermission(req opencode.PermissionRequest, reason, 
 		r.mu.Unlock()
 		return false
 	}
-	if _, dup := r.pendingByID[req.ID]; dup {
+	if _, dup := r.pendingByID[entry.id]; dup {
 		r.mu.Unlock()
 		return false
 	}
-	entry := &pendingPermEntry{
-		req:    req,
-		reason: reason,
-		source: source,
-	}
-	r.pendingByID[req.ID] = entry
-	r.pendingOrder = append(r.pendingOrder, req.ID)
+	r.pendingByID[entry.id] = entry
+	r.pendingOrder = append(r.pendingOrder, entry.id)
 
 	var snap *Task
 	if len(r.pendingOrder) == 1 {
 		snap = r.applyPendingStatusLocked(entry, nowTS)
 	} else {
-		if r.task.Metadata == nil {
-			r.task.Metadata = map[string]any{}
-		}
-		r.task.Metadata["pending_permission_count"] = len(r.pendingOrder)
+		r.updatePendingCountMetaLocked()
 		snap = cloneTask(r.task)
 	}
 	r.mu.Unlock()
 
-	r.runtime.bindPermission(req.ID, r)
+	r.runtime.bindPendingInput(entry.id, r)
 	r.runtime.markContextPaused(r.contextID, r.taskID)
 	r.persistAndPush(snap)
 	return true
 }
 
-func (r *taskRunner) handleExternalPermissionReplied(requestID string) {
+func (r *taskRunner) pauseForPermission(req opencode.PermissionRequest, reason, source string) bool {
+	return r.pauseForPendingInput(&pendingInputEntry{
+		kind:   pendingKindPermission,
+		id:     req.ID,
+		perm:   req,
+		reason: reason,
+		source: source,
+	})
+}
+
+func (r *taskRunner) pauseForForm(form opencode.FormInfo) bool {
+	return r.pauseForPendingInput(&pendingInputEntry{
+		kind: pendingKindForm,
+		id:   form.ID,
+		form: form,
+	})
+}
+
+func (r *taskRunner) handleExternalInputResolved(requestID string) {
 	nowTS := formatTimestamp(r.runtime.now())
 
 	r.mu.Lock()
@@ -788,9 +860,7 @@ func (r *taskRunner) handleExternalPermissionReplied(requestID string) {
 		if wasFront {
 			snap = r.applyPendingStatusLocked(r.pendingByID[r.pendingOrder[0]], nowTS)
 		} else {
-			if r.task.Metadata != nil {
-				r.task.Metadata["pending_permission_count"] = len(r.pendingOrder)
-			}
+			r.updatePendingCountMetaLocked()
 			snap = cloneTask(r.task)
 		}
 	} else {
@@ -800,7 +870,7 @@ func (r *taskRunner) handleExternalPermissionReplied(requestID string) {
 	}
 	r.mu.Unlock()
 
-	r.runtime.unbindPermissions([]string{targetID}, r)
+	r.runtime.unbindPendingInputs([]string{targetID}, r)
 	if clearedPause {
 		r.runtime.clearContextPaused(r.contextID, r.taskID)
 	}
@@ -822,24 +892,58 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 		return nil, errTaskContextMismatch
 	}
 	frontID := r.pendingOrder[0]
-	pendingSnapshot := make(map[string]struct{}, len(r.pendingOrder))
+	pendingSnapshot := make(map[string]*pendingInputEntry, len(r.pendingOrder))
+	permPendingIDs := make(map[string]struct{}, len(r.pendingOrder))
 	for _, id := range r.pendingOrder {
-		pendingSnapshot[id] = struct{}{}
+		if entry := r.pendingByID[id]; entry != nil {
+			cp := *entry
+			pendingSnapshot[id] = &cp
+			if entry.kind == pendingKindPermission {
+				permPendingIDs[id] = struct{}{}
+			}
+		}
 	}
 	sessID := r.sessionID
 	r.mu.Unlock()
 
-	parsed, err := parsePermissionResumeMessage(msg, frontID, pendingSnapshot)
+	explicitID, err := extractExplicitPendingTargetID(msg)
 	if err != nil {
 		return nil, err
 	}
-	targetReqID := parsed.RequestID
-	if targetReqID == "" {
-		targetReqID = frontID
+	targetID := frontID
+	if explicitID != "" {
+		if _, ok := pendingSnapshot[explicitID]; !ok {
+			frontEntry := pendingSnapshot[frontID]
+			if frontEntry != nil && frontEntry.kind == pendingKindForm {
+				return nil, fmt.Errorf("%w: form_id %q does not match any pending form (front=%q)", errInvalidFormReply, explicitID, frontID)
+			}
+			return nil, fmt.Errorf("%w: request_id %q does not match any pending permission (front=%q)", errInvalidApprovalReply, explicitID, frontID)
+		}
+		targetID = explicitID
+	}
+	targetEntry := pendingSnapshot[targetID]
+	if targetEntry == nil {
+		return nil, errTaskNotResumable
 	}
 
-	if parsed.Decision != "reject" && !ident.IsAdmin() {
-		return nil, errApprovalRequiresAdmin
+	var parsedPerm parsedPermissionReply
+	var parsedForm parsedFormReply
+	if targetEntry.kind == pendingKindForm {
+		parsedForm, err = parseFormResumeMessage(msg, targetEntry.form)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		parsedPerm, err = parsePermissionResumeMessage(msg, frontID, permPendingIDs)
+		if err != nil {
+			return nil, err
+		}
+		if parsedPerm.RequestID != "" {
+			targetID = parsedPerm.RequestID
+		}
+		if parsedPerm.Decision != "reject" && !ident.IsAdmin() {
+			return nil, errApprovalRequiresAdmin
+		}
 	}
 
 	if strings.TrimSpace(msg.MessageID) == "" {
@@ -860,7 +964,7 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 		r.mu.Unlock()
 		return nil, errTaskNotResumable
 	}
-	if _, stillPending := r.pendingByID[targetReqID]; !stillPending {
+	if _, stillPending := r.pendingByID[targetID]; !stillPending {
 		r.mu.Unlock()
 		return nil, errTaskNotResumable
 	}
@@ -883,6 +987,10 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 			delete(workingSnap.Metadata, "pending_permission_id")
 			delete(workingSnap.Metadata, "pending_permission_action")
 			delete(workingSnap.Metadata, "pending_permission_count")
+			delete(workingSnap.Metadata, "pending_form_id")
+			delete(workingSnap.Metadata, "pending_form_title")
+			delete(workingSnap.Metadata, "pending_input_type")
+			delete(workingSnap.Metadata, "pending_input_count")
 		}
 		workingSnap.Status = TaskStatus{
 			State:     StateWorking,
@@ -913,12 +1021,24 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 	}
 	r.mu.Unlock()
 
-	replyErr := r.runtime.opencode.ReplyPermission(ctx, sessID, targetReqID, parsed.Decision, parsed.Message)
+	var replyErr error
+	if targetEntry.kind == pendingKindForm {
+		if parsedForm.Cancel {
+			replyErr = r.runtime.opencode.CancelForm(ctx, sessID, targetID, parsedForm.CancelMessage)
+		} else {
+			replyErr = r.runtime.opencode.ReplyForm(ctx, sessID, targetID, parsedForm.Answer)
+			if errors.Is(replyErr, opencode.ErrInvalidFormAnswer) {
+				replyErr = fmt.Errorf("%w: %v", errInvalidFormReply, replyErr)
+			}
+		}
+	} else {
+		replyErr = r.runtime.opencode.ReplyPermission(ctx, sessID, targetID, parsedPerm.Decision, parsedPerm.Message)
+	}
 
 	r.mu.Lock()
 	r.resuming = false
-	_, externallyResolved := r.extRepliedDuring[targetReqID]
-	delete(r.extRepliedDuring, targetReqID)
+	_, externallyResolved := r.extRepliedDuring[targetID]
+	delete(r.extRepliedDuring, targetID)
 
 	var otherExternallyResolved []string
 	for extID := range r.extRepliedDuring {
@@ -955,7 +1075,7 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 		}
 		r.mu.Unlock()
 		if len(drainedIDs) > 0 {
-			r.runtime.unbindPermissions(drainedIDs, r)
+			r.runtime.unbindPendingInputs(drainedIDs, r)
 		}
 		if extClearedPause {
 			r.runtime.clearContextPaused(r.contextID, r.taskID)
@@ -966,8 +1086,8 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 		return nil, replyErr
 	}
 
-	resolvedIDs := []string{targetReqID}
-	r.removePendingLocked(targetReqID)
+	resolvedIDs := []string{targetID}
+	r.removePendingLocked(targetID)
 	for _, extID := range otherExternallyResolved {
 		if r.removePendingLocked(extID) {
 			resolvedIDs = append(resolvedIDs, extID)
@@ -989,7 +1109,7 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 	}
 	r.mu.Unlock()
 
-	r.runtime.unbindPermissions(resolvedIDs, r)
+	r.runtime.unbindPendingInputs(resolvedIDs, r)
 	if clearedPause {
 		r.runtime.clearContextPaused(r.contextID, r.taskID)
 	}
@@ -1005,7 +1125,7 @@ func (r *taskRunner) Resume(ctx context.Context, ident *auth.Identity, msg Messa
 
 // Cancel atomically transitions a non-terminal runner to TASK_STATE_CANCELED.
 func (r *taskRunner) Cancel(ctx context.Context, reason string) (*Task, bool) {
-	snap, transitioned, sessID, pendingIDs := r.finalize(StateCanceled, "", reason)
+	snap, transitioned, sessID, pendingEntries := r.finalize(StateCanceled, "", reason)
 	if !transitioned {
 		return snap, false
 	}
@@ -1014,15 +1134,19 @@ func (r *taskRunner) Cancel(ctx context.Context, reason string) (*Task, bool) {
 	intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if sessID != "" {
-		for _, permID := range pendingIDs {
-			_ = r.runtime.opencode.ReplyPermission(intCtx, sessID, permID, "reject", "Task canceled by caller")
+		for _, entry := range pendingEntries {
+			if entry.kind == pendingKindForm {
+				_ = r.runtime.opencode.CancelForm(intCtx, sessID, entry.id, "")
+			} else {
+				_ = r.runtime.opencode.ReplyPermission(intCtx, sessID, entry.id, "reject", "Task canceled by caller")
+			}
 		}
 		_, _ = r.runtime.opencode.InterruptSession(intCtx, sessID)
 	}
 	return snap, true
 }
 
-func (r *taskRunner) finalize(state, replyText, errMsg string) (*Task, bool, string, []string) {
+func (r *taskRunner) finalize(state, replyText, errMsg string) (*Task, bool, string, []*pendingInputEntry) {
 	nowTS := formatTimestamp(r.runtime.now())
 	v1State := normalizeV1TaskState(state)
 
@@ -1037,6 +1161,13 @@ func (r *taskRunner) finalize(state, replyText, errMsg string) (*Task, bool, str
 	r.paused = false
 	r.resuming = false
 	pendingIDs := append([]string(nil), r.pendingOrder...)
+	pendingEntries := make([]*pendingInputEntry, 0, len(pendingIDs))
+	for _, id := range pendingIDs {
+		if entry := r.pendingByID[id]; entry != nil {
+			cp := *entry
+			pendingEntries = append(pendingEntries, &cp)
+		}
+	}
 	r.pendingOrder = nil
 	clear(r.pendingByID)
 	clear(r.extRepliedDuring)
@@ -1089,7 +1220,7 @@ func (r *taskRunner) finalize(state, replyText, errMsg string) (*Task, bool, str
 	close(r.doneCh)
 	r.mu.Unlock()
 
-	r.runtime.unbindPermissions(pendingIDs, r)
+	r.runtime.unbindPendingInputs(pendingIDs, r)
 	r.runtime.clearContextPaused(r.contextID, r.taskID)
 	if sessID != "" {
 		r.runtime.unbindSession(sessID, r)
@@ -1097,7 +1228,7 @@ func (r *taskRunner) finalize(state, replyText, errMsg string) (*Task, bool, str
 	}
 	r.persistAndPush(snap)
 	r.runtime.scheduleEvict(r.taskID, r)
-	return snap, true, sessID, pendingIDs
+	return snap, true, sessID, pendingEntries
 }
 
 func (r *taskRunner) run() {
@@ -1246,7 +1377,15 @@ func (r *taskRunner) run() {
 				}
 
 			case "permission.replied":
-				r.handleExternalPermissionReplied(ev.PermReplyID)
+				r.handleExternalInputResolved(ev.PermReplyID)
+
+			case "form.created":
+				if ev.FormReq != nil {
+					r.pauseForForm(*ev.FormReq)
+				}
+
+			case "form.replied", "form.cancelled":
+				r.handleExternalInputResolved(ev.FormReplyID)
 
 			case "session.step.failed":
 				if ev.Error != nil {
