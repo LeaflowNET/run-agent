@@ -12,14 +12,21 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN go build -trimpath -ldflags="-s -w" -o /out/leaflow-agent-shim ./cmd/leaflow-agent-shim
 
-# Stage 2: Managed Agent Runtime Image (Unmodified OpenCode v2 + leaflow-agent-shim + developer & MCP toolchain)
+# Stage 2: Extract ONLY the single native glibc opencode binary (avoids shipping 3 unused ~262MB copies)
+FROM node:22-bookworm-slim AS opencode-extractor
+ARG OPENCODE_VERSION=2.5.1
+RUN npm install -g "@opencode/cli@${OPENCODE_VERSION}" \
+    && mkdir -p /out \
+    && cp -L /usr/local/bin/opencode /out/opencode \
+    && chmod 0755 /out/opencode \
+    && /out/opencode --version
+
+# Stage 3: Managed Agent Runtime Image (Unmodified OpenCode v2 + leaflow-agent-shim + developer & MCP toolchain)
 FROM node:22-bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/LeaflowNET/run-agent" \
       org.opencontainers.image.description="Open-source runtime image and A2A v1.0 / Auto-Review shim for Leaflow Run Managed Agents" \
       org.opencontainers.image.licenses="MIT"
-
-ARG OPENCODE_VERSION=2.5.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/data \
@@ -27,6 +34,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     XDG_DATA_HOME=/data/.local/share \
     XDG_CACHE_HOME=/data/.cache \
     XDG_STATE_HOME=/data/.local/state \
+    NPM_CONFIG_CACHE=/data/.cache/npm \
+    UV_CACHE_DIR=/data/.cache/uv \
+    UV_TOOL_DIR=/data/.local/share/uv/tools \
+    PIP_CACHE_DIR=/data/.cache/pip \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_MODELS_FETCH=1 \
     OPENCODE_DISABLE_FREE_MODELS=1 \
@@ -61,19 +72,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
-    && npm install -g "@opencode/cli@${OPENCODE_VERSION}" \
-    && rm -f /usr/local/lib/node_modules/@opencode/cli/bin/.opencode \
-             /usr/local/lib/node_modules/@opencode/cli/bin/.opencode2 \
-    && npm cache clean --force \
     && (id -u agent >/dev/null 2>&1 || useradd -m -u 10001 -s /bin/bash -d /data agent) \
     && (id -u shim >/dev/null 2>&1 || useradd -M -u 10002 -g 10001 -s /usr/sbin/nologin shim)
 
+COPY --from=opencode-extractor /out/opencode /usr/local/bin/opencode
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --from=shim-builder /out/leaflow-agent-shim /usr/local/bin/leaflow-agent-shim
 COPY entrypoint.sh /usr/local/bin/leaflow-agent-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/opencode /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-entrypoint.sh
 
-RUN mkdir -p /data/workspace /data/sessions /data/.leaflow /etc/leaflow-agent /etc/opencode \
+RUN mkdir -p /data/workspace /data/sessions /data/.cache/npm /data/.cache/uv /data/.npm /data/.leaflow /etc/leaflow-agent /etc/opencode \
     && chown -R 10001:10001 /data \
     && chown 10002:10001 /data/.leaflow \
     && chown 10002:0 /etc/opencode \
