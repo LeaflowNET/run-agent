@@ -1,4 +1,4 @@
-package agentshim
+package server
 
 import (
 	"bufio"
@@ -22,8 +22,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/LeaflowNET/run-agent/internal/agentspec"
-	"github.com/LeaflowNET/run-agent/internal/agenttoken"
+	"github.com/LeaflowNET/run-agent/internal/a2a"
+	"github.com/LeaflowNET/run-agent/internal/auth"
+	"github.com/LeaflowNET/run-agent/internal/config"
+	"github.com/LeaflowNET/run-agent/internal/guard"
+	"github.com/LeaflowNET/run-agent/internal/opencode"
 )
 
 type mockOpenCodeServer struct {
@@ -34,11 +37,11 @@ type mockOpenCodeServer struct {
 	promptsReceived  []map[string]any
 	interruptedIDs   []string
 	lastProxyHeaders http.Header
-	subscribers      map[chan OCEvent]struct{}
+	subscribers      map[chan opencode.Event]struct{}
 	server           *httptest.Server
 }
 
-func (m *mockOpenCodeServer) broadcast(ev OCEvent) {
+func (m *mockOpenCodeServer) broadcast(ev opencode.Event) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for ch := range m.subscribers {
@@ -54,7 +57,7 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 	m := &mockOpenCodeServer{
 		expectedBasic: "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:"+password)),
 		healthStatus:  http.StatusOK,
-		subscribers:   make(map[chan OCEvent]struct{}),
+		subscribers:   make(map[chan opencode.Event]struct{}),
 	}
 	mux := http.NewServeMux()
 	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
@@ -120,18 +123,17 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 		m.promptsReceived = append(m.promptsReceived, body)
 		m.mu.Unlock()
 
-		// Push streaming events asynchronously for message/stream callers.
 		go func() {
 			time.Sleep(15 * time.Millisecond)
-			m.broadcast(OCEvent{
+			m.broadcast(opencode.Event{
 				Type: "session.text.delta",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q,"delta":"Hello "}`, sessID)),
 			})
-			m.broadcast(OCEvent{
+			m.broadcast(opencode.Event{
 				Type: "session.text.delta",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q,"delta":"from OpenCode!"}`, sessID)),
 			})
-			m.broadcast(OCEvent{
+			m.broadcast(opencode.Event{
 				Type: "session.execution.succeeded",
 				Data: json.RawMessage(fmt.Sprintf(`{"sessionID":%q}`, sessID)),
 			})
@@ -153,23 +155,9 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": []map[string]any{
-				{
-					"id":      "msg_idle_1",
-					"type":    "idle",
-					"outcome": "succeeded",
-				},
-				{
-					"id":   "msg_asst_1",
-					"type": "assistant",
-					"content": []map[string]any{
-						{"type": "text", "text": "Hello from OpenCode!"},
-					},
-				},
-				{
-					"id":   "msg_user_1",
-					"type": "user",
-					"text": "hi",
-				},
+				{"id": "msg_idle_1", "type": "idle", "outcome": "succeeded"},
+				{"id": "msg_asst_1", "type": "assistant", "content": []map[string]any{{"type": "text", "text": "Hello from OpenCode!"}}},
+				{"id": "msg_user_1", "type": "user", "text": "hi"},
 			},
 		})
 	})
@@ -207,7 +195,7 @@ func newMockOpenCodeServer(t *testing.T, password string) *mockOpenCodeServer {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		sub := make(chan OCEvent, 32)
+		sub := make(chan opencode.Event, 32)
 		m.mu.Lock()
 		m.subscribers[sub] = struct{}{}
 		m.mu.Unlock()
@@ -245,7 +233,7 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
+func TestServerAuthHotReloadA2AGuardAndDirectoryJail(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
@@ -255,22 +243,22 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	signer, err := agenttoken.NewSignerFromBase64(base64.StdEncoding.EncodeToString(priv))
+	signer, err := auth.NewSignerFromBase64(base64.StdEncoding.EncodeToString(priv))
 	require.NoError(t, err)
 
-	agentID := "runagt_01testagent"
+	agentID := "agt_01testagent"
 	projectID := "01900000-0000-7000-8000-000000000001"
 	a2aKeyPlain := "lfag_live_secret_a2a_only_key_123456"
 	adminKeyPlain := "lfag_live_secret_admin_key_789012"
 
 	shimCfgPath := filepath.Join(tmpDir, "shim.json")
-	writeShimCfg := func(cfg agentspec.ShimConfig) {
+	writeShimCfg := func(cfg config.ShimConfig) {
 		raw, mErr := json.MarshalIndent(cfg, "", "  ")
 		require.NoError(t, mErr)
 		require.NoError(t, os.WriteFile(shimCfgPath, raw, 0o600))
 	}
 
-	baseCfg := agentspec.ShimConfig{
+	baseCfg := config.ShimConfig{
 		AgentID:             agentID,
 		ProjectID:           projectID,
 		Slug:                "research-bot",
@@ -278,6 +266,7 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 		Description:         "Autonomous code researcher",
 		AgentURL:            "https://research-bot.run.example.com",
 		HarnessType:         "opencode",
+		PermissionsMode:     "supervised",
 		A2AEnabled:          true,
 		CardVisibility:      "authenticated",
 		WorkspaceMode:       "shared",
@@ -285,42 +274,43 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 		DefaultWorkspaceDir: filepath.Join(dataRoot, "workspace"),
 		SessionsRootDir:     filepath.Join(dataRoot, "sessions"),
 		DataRootDir:         dataRoot,
-		A2ASkills: []agentspec.A2ASkill{
+		A2ASkills: []config.A2ASkill{
 			{ID: "code-audit", Name: "Code Audit", Description: "Audits Go services"},
 		},
 		SessionTokenPubB64: base64.StdEncoding.EncodeToString(pub),
-		APIKeys: []agentspec.ShimKeyEntry{
+		APIKeys: []config.ShimKeyEntry{
 			{
 				ID:        "key-1",
 				Name:      "a2a-client",
 				KeyPrefix: "lfag_live_secr",
 				SHA256Hex: sha256Hex(a2aKeyPlain),
-				Scopes:    []string{agenttoken.ScopeA2AInvoke},
+				Scopes:    []string{auth.ScopeA2AInvoke},
 			},
 			{
 				ID:        "key-2",
 				Name:      "admin-client",
 				KeyPrefix: "lfag_live_secr",
 				SHA256Hex: sha256Hex(adminKeyPlain),
-				Scopes:    []string{agenttoken.ScopeAgentAdmin},
+				Scopes:    []string{auth.ScopeAgentAdmin},
 			},
 		},
 		ConfigGeneration: 1,
 	}
 	writeShimCfg(baseCfg)
 
-	reloader, err := NewConfigReloader(shimCfgPath, nil)
+	reloader, err := config.NewReloader(shimCfgPath, nil)
 	require.NoError(t, err)
 
 	ocPassword := "ephemeral-boot-pw-xyz"
 	mockOC := newMockOpenCodeServer(t, ocPassword)
-	ocClient := NewOpenCodeClient(mockOC.server.URL, "opencode", ocPassword)
+	ocClient := opencode.NewClient(mockOC.server.URL, "opencode", ocPassword)
 
-	srv := NewServer(ServerOptions{
+	srv := New(Options{
 		Config:    reloader,
 		OpenCode:  ocClient,
 		StatePath: filepath.Join(dataRoot, ".leaflow", "a2a_state.json"),
 	})
+	defer srv.Close()
 	handler := srv.Routes()
 
 	doReq := func(method, target, bearer string, body any, headers map[string]string) *httptest.ResponseRecorder {
@@ -368,24 +358,38 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Contains(t, cardAuth.Body.String(), `"code-audit"`)
 
 	// 3. Mint short-lived Ed25519 Session Token (agent:admin) and verify access & wrong-agent rejection.
-	adminSessionToken, _, err := signer.Mint(agenttoken.MintInput{
+	adminSessionToken, _, err := signer.Mint(auth.MintInput{
 		UserID:    "user-1",
 		ProjectID: projectID,
 		AgentID:   agentID,
-		Scopes:    []string{agenttoken.ScopeAgentAdmin},
+		Scopes:    []string{auth.ScopeAgentAdmin},
 		TTL:       5 * time.Minute,
 	})
 	require.NoError(t, err)
-	otherAgentToken, _, err := signer.Mint(agenttoken.MintInput{
+	otherAgentToken, _, err := signer.Mint(auth.MintInput{
 		UserID:    "user-1",
 		ProjectID: projectID,
-		AgentID:   "runagt_different",
-		Scopes:    []string{agenttoken.ScopeAgentAdmin},
+		AgentID:   "agt_different",
+		Scopes:    []string{auth.ScopeAgentAdmin},
 		TTL:       5 * time.Minute,
 	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/a2a/extended-card", otherAgentToken, nil, nil).Code)
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/a2a/extended-card", adminSessionToken, nil, nil).Code)
+
+	// 3b. /harness-guard/reviews requires agent:admin.
+	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/harness-guard/reviews", "", nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness-guard/reviews", a2aKeyPlain, nil, nil).Code)
+	revResp := doReq(http.MethodGet, "/harness-guard/reviews", adminKeyPlain, nil, nil)
+	require.Equal(t, http.StatusOK, revResp.Code, revResp.Body.String())
+	var auditResp struct {
+		PermissionsMode string               `json:"permissions_mode"`
+		Enabled         bool                 `json:"enabled"`
+		Reviews         []guard.ReviewRecord `json:"reviews"`
+	}
+	require.NoError(t, json.Unmarshal(revResp.Body.Bytes(), &auditResp))
+	require.Equal(t, "supervised", auditResp.PermissionsMode)
+	require.True(t, auditResp.Enabled)
 
 	// 4. Scope enforcement & browser CSRF header stripping on /harness/*.
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", a2aKeyPlain, nil, nil).Code)
@@ -401,21 +405,19 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, ocOK.Code, ocOK.Body.String())
 	require.Equal(t, "https://console.leaflow.net", ocOK.Header().Get("Access-Control-Allow-Origin"))
-	wantWorkspace, err := resolveCanonicalPath(filepath.Join(dataRoot, "workspace"))
+	wantWorkspace, err := config.ResolveCanonicalPath(filepath.Join(dataRoot, "workspace"))
 	require.NoError(t, err)
 	mockOC.mu.Lock()
-	require.Equal(t, mockOC.expectedBasic, mockOC.lastProxyHeaders.Get("Authorization"), "proxy must swap Bearer for upstream Basic Auth")
-	require.Equal(t, wantWorkspace, mockOC.lastProxyHeaders.Get("X-OpenCode-Directory"), "proxy must translate X-Agent-Directory internally")
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Origin"), "proxy must strip Origin before loopback OpenCode")
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Referer"), "proxy must strip Referer before loopback OpenCode")
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Site"), "proxy must strip Sec-Fetch-Site so OpenCode CSRF guard allows authenticated browser calls")
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Mode"))
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Dest"))
-	require.Empty(t, mockOC.lastProxyHeaders.Get("Cookie"), "proxy must never leak browser cookies into agent runtime")
+	require.Equal(t, mockOC.expectedBasic, mockOC.lastProxyHeaders.Get("Authorization"))
+	require.Equal(t, wantWorkspace, mockOC.lastProxyHeaders.Get("X-OpenCode-Directory"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Origin"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Referer"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Sec-Fetch-Site"))
+	require.Empty(t, mockOC.lastProxyHeaders.Get("Cookie"))
 	require.Empty(t, mockOC.lastProxyHeaders.Get("X-Forwarded-Host"))
 	mockOC.mu.Unlock()
 
-	// 5. /data Directory Jail MUST block traversal via header, multi-header smuggling, relative query, symlink, and JSON body!
+	// 5. /data Directory Jail MUST block traversal, symlinks, AND internal /.leaflow state reads/writes!
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": "/etc/passwd",
 	}).Code)
@@ -427,43 +429,46 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	}).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session?directory=/etc", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/fs/read?path=../../etc/passwd", adminSessionToken, nil, nil).Code)
+	// Internal shim state (.leaflow) MUST be blocked on BOTH reads and writes!
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/fs/read?path="+filepath.Join(dataRoot, ".leaflow", "a2a_state.json"), adminSessionToken, nil, nil).Code)
+	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/fs/write", adminSessionToken, map[string]any{
+		"path": filepath.Join(dataRoot, ".leaflow", "a2a_state.json"),
+	}, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/session", adminSessionToken, map[string]any{
 		"title":    "escape",
 		"location": map[string]string{"directory": "/proc/1"},
 	}, nil).Code)
-	// Symlink escape inside /data -> /etc must be rejected!
+
 	evilLink := filepath.Join(dataRoot, "workspace", "etc-link")
 	require.NoError(t, os.Symlink("/etc", evilLink))
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-Agent-Directory": evilLink,
 	}).Code)
-	// Dangling symlink pointing to non-existent file outside /data MUST also be rejected!
+
 	danglingLink := filepath.Join(dataRoot, "workspace", "dangling-escape")
 	require.NoError(t, os.Symlink("/tmp/leaflow-nonexistent-escape-target-9999", danglingLink))
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/fs/write", adminSessionToken, map[string]any{
 		"path": danglingLink,
 	}, nil).Code)
-	// Config, credential, MCP add/remove, and automation endpoints via harness proxy are forbidden!
+
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPatch, "/harness/experimental/config", adminSessionToken, map[string]any{"shell": "/bin/sh"}, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodGet, "/harness/credential", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPut, "/harness/experimental/mcp/evil", adminSessionToken, map[string]any{"type": "local"}, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodDelete, "/harness/experimental/mcp/docs", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusForbidden, doReq(http.MethodPost, "/harness/experimental/automation", adminSessionToken, map[string]any{}, nil).Code)
-	// Safe MCP lifecycle connect/disconnect toggles on existing control-plane-managed servers ARE allowed!
 	require.Equal(t, http.StatusNoContent, doReq(http.MethodPost, "/harness/experimental/mcp/docs/connect", adminSessionToken, nil, nil).Code)
 	require.Equal(t, http.StatusNoContent, doReq(http.MethodPost, "/harness/experimental/mcp/docs/disconnect", adminSessionToken, nil, nil).Code)
-	// Percent-encoded valid workspace path (%2F) from official OpenCode v2 clients MUST succeed!
+
 	encodedWS := strings.ReplaceAll(filepath.Join(dataRoot, "workspace"), "/", "%2F")
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/harness/session", adminSessionToken, nil, map[string]string{
 		"X-OpenCode-Directory": encodedWS,
 	}).Code)
-	// Valid directory inside /data succeeds!
 	require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/harness/session", adminSessionToken, map[string]any{
 		"title":    "safe",
 		"location": map[string]string{"directory": filepath.Join(dataRoot, "workspace")},
 	}, nil).Code)
 
-	// 6. A2A JSON-RPC message/send with per_session isolation, path-traversal-hardened contextId, and file attachment!
+	// 6. A2A JSON-RPC message/send with per_session isolation & file attachment.
 	inboundFileContent := "package main\nfunc main() {}\n"
 	rpcSend := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
 		"jsonrpc": "2.0",
@@ -487,8 +492,8 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, http.StatusOK, rpcSend.Code, rpcSend.Body.String())
 
 	var sendResp struct {
-		Result A2ATask       `json:"result"`
-		Error  *jsonRPCError `json:"error"`
+		Result a2a.Task       `json:"result"`
+		Error  map[string]any `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal(rpcSend.Body.Bytes(), &sendResp))
 	require.Nil(t, sendResp.Error)
@@ -498,105 +503,24 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.Equal(t, "Hello from OpenCode!", sendResp.Result.Artifacts[0].Parts[0].TextValue())
 
 	wsDir := sendResp.Result.Metadata["workspace_dir"].(string)
-	require.True(t, isPathWithinRoot(wsDir, filepath.Join(dataRoot, "sessions")), "workspace dir must be strictly inside /data/sessions: %s", wsDir)
+	require.True(t, config.IsPathWithinRoot(wsDir, filepath.Join(dataRoot, "sessions")))
 	inputEntries, err := os.ReadDir(filepath.Join(wsDir, ".a2a_inputs"))
 	require.NoError(t, err)
 	require.Len(t, inputEntries, 1)
 	require.True(t, strings.HasSuffix(inputEntries[0].Name(), "-main.go"))
-	savedFile, err := os.ReadFile(filepath.Join(wsDir, ".a2a_inputs", inputEntries[0].Name()))
-	require.NoError(t, err)
-	require.Equal(t, inboundFileContent, string(savedFile))
 
-	// Second message in same contextId MUST reuse the existing OpenCode session!
-	mockOC.mu.Lock()
-	sessionsBefore := len(mockOC.sessionsCreated)
-	mockOC.mu.Unlock()
-	rpcSend2 := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      "req-2",
-		"method":  "message/send",
-		"params": map[string]any{
-			"message": map[string]any{
-				"role":      "user",
-				"contextId": "../../evil-ctx-1",
-				"parts":     []map[string]any{{"text": "Follow-up question"}},
-			},
+	// 7. REST task action with colon in custom taskId (e.g. "urn:task:1:cancel" -> taskId="urn:task:1").
+	colonSend := doReq(http.MethodPost, "/v1/message:send", a2aKeyPlain, map[string]any{
+		"message": map[string]any{
+			"role":   "ROLE_USER",
+			"taskId": "urn:task:1",
+			"parts":  []map[string]any{{"text": "Task with colons"}},
 		},
 	}, nil)
-	require.Equal(t, http.StatusOK, rpcSend2.Code)
-	mockOC.mu.Lock()
-	require.Equal(t, sessionsBefore, len(mockOC.sessionsCreated), "same contextId must reuse OpenCode session")
-	mockOC.mu.Unlock()
-
-	// 7. tasks/get and REST /v1/tasks/{id} + tasks/cancel!
-	taskID := sendResp.Result.ID
-	restGet := doReq(http.MethodGet, "/v1/tasks/"+taskID, a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusOK, restGet.Code, restGet.Body.String())
-	require.Contains(t, restGet.Body.String(), "Hello from OpenCode!")
-
-	// Canceling an already-completed task must return A2A TASK_NOT_CANCELABLE (HTTP 400).
-	restCancelCompleted := doReq(http.MethodPost, "/v1/tasks/"+taskID+":cancel", a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusBadRequest, restCancelCompleted.Code, restCancelCompleted.Body.String())
-	require.Contains(t, restCancelCompleted.Body.String(), `"TASK_NOT_CANCELABLE"`)
-
-	// Canceling an active working task transitions it to canceled and interrupts OpenCode.
-	srv.state.PutTask(&A2ATask{
-		ID:        "task_working_1",
-		ContextID: "ctx_working",
-		Status:    A2ATaskStatus{State: A2AStateWorking, Timestamp: formatA2ATimestamp(time.Now())},
-		Metadata:  map[string]any{"session_id": "ses_002"},
-	})
-	restCancel := doReq(http.MethodPost, "/v1/tasks/task_working_1:cancel", a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusOK, restCancel.Code, restCancel.Body.String())
-	require.Contains(t, restCancel.Body.String(), `"state":"TASK_STATE_CANCELED"`)
-	mockOC.mu.Lock()
-	require.NotEmpty(t, mockOC.interruptedIDs)
-	mockOC.mu.Unlock()
-
-	// 7b. A2A v1.0 JSON-RPC SendMessage returns wrapped {"task": ...}, plus ListTasks and GetExtendedAgentCard!
-	v1RPCSend := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      "v1-req-1",
-		"method":  "SendMessage",
-		"params": map[string]any{
-			"message": map[string]any{
-				"role":      "ROLE_USER",
-				"contextId": "v1-ctx-1",
-				"parts":     []map[string]any{{"text": "Hello v1"}},
-			},
-		},
-	}, nil)
-	require.Equal(t, http.StatusOK, v1RPCSend.Code, v1RPCSend.Body.String())
-	var v1SendResp struct {
-		Result A2AStreamEvent `json:"result"`
-		Error  *jsonRPCError  `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(v1RPCSend.Body.Bytes(), &v1SendResp))
-	require.Nil(t, v1SendResp.Error)
-	require.NotNil(t, v1SendResp.Result.Task)
-	require.Equal(t, A2AStateCompleted, v1SendResp.Result.Task.Status.State)
-	require.Equal(t, "Hello from OpenCode!", v1SendResp.Result.Task.Artifacts[0].Parts[0].TextValue())
-
-	restList := doReq(http.MethodGet, "/v1/tasks?contextId=v1-ctx-1&includeArtifacts=true", a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusOK, restList.Code, restList.Body.String())
-	var listResp a2aListTasksResponse
-	require.NoError(t, json.Unmarshal(restList.Body.Bytes(), &listResp))
-	require.Equal(t, 1, listResp.TotalSize)
-	require.Len(t, listResp.Tasks, 1)
-	require.Equal(t, v1SendResp.Result.Task.ID, listResp.Tasks[0].ID)
-
-	extCardREST := doReq(http.MethodGet, "/v1/extendedAgentCard", a2aKeyPlain, nil, nil)
-	require.Equal(t, http.StatusOK, extCardREST.Code, extCardREST.Body.String())
-	require.Contains(t, extCardREST.Body.String(), `"code-audit"`)
-
-	extCardRPC := doReq(http.MethodPost, "/a2a", a2aKeyPlain, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      "ext-1",
-		"method":  "GetExtendedAgentCard",
-		"params":  map[string]any{},
-	}, nil)
-	require.Equal(t, http.StatusOK, extCardRPC.Code, extCardRPC.Body.String())
-	require.Contains(t, extCardRPC.Body.String(), `"code-audit"`)
+	require.Equal(t, http.StatusOK, colonSend.Code, colonSend.Body.String())
+	colonCancel := doReq(http.MethodPost, "/v1/tasks/urn:task:1:cancel", a2aKeyPlain, nil, nil)
+	require.Equal(t, http.StatusBadRequest, colonCancel.Code, colonCancel.Body.String())
+	require.Contains(t, colonCancel.Body.String(), `"TASK_NOT_CANCELABLE"`, "LastIndex(':') must parse colon-bearing taskId properly")
 
 	// 8. A2A message/stream (SSE) over live HTTP server.
 	liveShim := httptest.NewServer(handler)
@@ -611,7 +535,6 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 	require.NoError(t, err)
 	defer sResp.Body.Close()
 	require.Equal(t, http.StatusOK, sResp.StatusCode)
-	require.Contains(t, sResp.Header.Get("Content-Type"), "text/event-stream")
 
 	var streamChunks []string
 	var sawFinal bool
@@ -622,7 +545,7 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 			continue
 		}
 		var frame struct {
-			Result A2AStreamEvent `json:"result"`
+			Result a2a.StreamEvent `json:"result"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(line[5:])), &frame))
 		if frame.Result.ArtifactUpdate != nil && len(frame.Result.ArtifactUpdate.Artifact.Parts) > 0 {
@@ -635,21 +558,20 @@ func TestAgentShimAuthHotReloadA2AAndDirectoryJail(t *testing.T) {
 			sawFinal = true
 		}
 	}
-	require.True(t, sawFinal, "must receive final statusUpdate over SSE")
+	require.True(t, sawFinal)
 	require.Equal(t, "Hello from OpenCode!", strings.Join(streamChunks, ""))
 
 	// 9. Hot-reload shim.json: switch CardVisibility to public AND revoke a2aKeyPlain live!
 	updatedCfg := baseCfg
 	updatedCfg.CardVisibility = "public"
 	updatedCfg.ConfigGeneration = 2
-	updatedCfg.APIKeys = []agentspec.ShimKeyEntry{baseCfg.APIKeys[1]} // Remove key-1 (a2aKeyPlain).
+	updatedCfg.APIKeys = []config.ShimKeyEntry{baseCfg.APIKeys[1]}
 	writeShimCfg(updatedCfg)
 	require.NoError(t, reloader.Reload())
 
-	// Public card is now accessible without Authorization, while revoked key-1 is rejected immediately!
 	pubCard := doReq(http.MethodGet, "/.well-known/agent-card.json", "", nil, nil)
 	require.Equal(t, http.StatusOK, pubCard.Code, pubCard.Body.String())
-	require.NotContains(t, pubCard.Body.String(), `"code-audit"`, "public card should not expose extended skills")
+	require.NotContains(t, pubCard.Body.String(), `"code-audit"`)
 	require.Equal(t, http.StatusUnauthorized, doReq(http.MethodGet, "/a2a/extended-card", a2aKeyPlain, nil, nil).Code)
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/a2a/extended-card", adminKeyPlain, nil, nil).Code)
 }

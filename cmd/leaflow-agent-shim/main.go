@@ -11,7 +11,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/LeaflowNET/run-agent/internal/agentshim"
+	"github.com/LeaflowNET/run-agent/internal/config"
+	"github.com/LeaflowNET/run-agent/internal/opencode"
+	"github.com/LeaflowNET/run-agent/internal/server"
 )
 
 func main() {
@@ -23,16 +25,16 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
-	modelSyncInterval := agentshim.DefaultModelSyncInterval
+	modelSyncInterval := opencode.DefaultModelSyncInterval
 	if raw := strings.TrimSpace(os.Getenv("LEAFLOW_MODEL_SYNC_INTERVAL")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d >= 30*time.Second {
 			modelSyncInterval = d
 		}
 	}
-	modelSyncer := agentshim.NewModelSyncer(agentshim.ModelSyncOptions{
-		BaseConfigPath:     envOr("LEAFLOW_OPENCODE_BASE_CONFIG", agentshim.DefaultBaseOpenCodeConfigPath),
+	modelSyncer := opencode.NewModelSyncer(opencode.ModelSyncOptions{
+		BaseConfigPath:     envOr("LEAFLOW_OPENCODE_BASE_CONFIG", opencode.DefaultBaseConfigPath),
 		OverrideConfigPath: envOr("LEAFLOW_OPENCODE_OVERRIDE_CONFIG", ""),
-		ManagedConfigPath:  envOr("LEAFLOW_OPENCODE_MANAGED_CONFIG", agentshim.DefaultManagedOpenCodeConfigPath),
+		ManagedConfigPath:  envOr("LEAFLOW_OPENCODE_MANAGED_CONFIG", opencode.DefaultManagedConfigPath),
 		Interval:           modelSyncInterval,
 		Logger:             logger,
 	})
@@ -46,7 +48,7 @@ func main() {
 	}
 
 	listenAddr := envOr("LEAFLOW_AGENT_LISTEN_ADDR", ":8080")
-	shimConfigPath := envOr("LEAFLOW_AGENT_SHIM_CONFIG", agentshim.DefaultShimConfigPath)
+	shimConfigPath := envOr("LEAFLOW_AGENT_SHIM_CONFIG", config.DefaultShimConfigPath)
 	opencodeURL := envOr("LEAFLOW_OPENCODE_URL", "http://127.0.0.1:4096")
 	opencodeUser := envOr("LEAFLOW_OPENCODE_USERNAME", envOr("OPENCODE_SERVER_USERNAME", "opencode"))
 	opencodePass := strings.TrimSpace(os.Getenv("LEAFLOW_OPENCODE_PASSWORD"))
@@ -59,10 +61,10 @@ func main() {
 	defer stop()
 
 	// Wait briefly at boot if shim.json is being materialized by the container runtime.
-	var reloader *agentshim.ConfigReloader
+	var reloader *config.Reloader
 	var err error
 	for attempt := 0; attempt < 30; attempt++ {
-		reloader, err = agentshim.NewConfigReloader(shimConfigPath, logger)
+		reloader, err = config.NewReloader(shimConfigPath, logger)
 		if err == nil {
 			break
 		}
@@ -100,8 +102,8 @@ func main() {
 		}
 	}()
 
-	ocClient := agentshim.NewOpenCodeClient(opencodeURL, opencodeUser, opencodePass)
-	shimServer := agentshim.NewServer(agentshim.ServerOptions{
+	ocClient := opencode.NewClient(opencodeURL, opencodeUser, opencodePass)
+	shimServer := server.New(server.Options{
 		Config:    reloader,
 		OpenCode:  ocClient,
 		StatePath: statePath,

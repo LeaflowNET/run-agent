@@ -1,4 +1,4 @@
-package agentshim
+package opencode
 
 import (
 	"context"
@@ -132,7 +132,6 @@ func TestModelSyncerCanopyDiscoveryProtocolRoutingAndFiltering(t *testing.T) {
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(outBytes, &out))
 
-	// Must not inject unsolicited top-level `model` when user left it empty.
 	require.NotContains(t, out, "model")
 
 	providers := out["providers"].(map[string]any)
@@ -227,7 +226,6 @@ func TestModelSyncerHotOverrideAppliesMCPWithoutRefetchingModels(t *testing.T) {
 	require.Equal(t, 1, count)
 	require.Equal(t, int32(1), fetches.Load())
 
-	// Control plane hot-pushes a new persistent MCP server via .base-override.json.
 	hotOverride := `{"providers":{"canopy":{"name":"Leaflow Canopy","package":"@opencode/ai/providers/openai-compatible","env":["CANOPY_API_KEY"],"settings":{"baseURL":"` + srv.URL + `/v1"}}},"mcp":{"servers":{"docs":{"type":"remote","url":"https://mcp.context7.com/mcp"}}}}`
 	require.NoError(t, os.WriteFile(overridePath, []byte(hotOverride), 0o644))
 

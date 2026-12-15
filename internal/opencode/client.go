@@ -1,4 +1,6 @@
-package agentshim
+// Package opencode implements the loopback OpenCode v2 HTTP/SSE client,
+// a lazy refcounted single-connection EventHub, and dynamic model catalog sync.
+package opencode
 
 import (
 	"bufio"
@@ -14,15 +16,15 @@ import (
 	"time"
 )
 
-// OpenCodeClient speaks OpenCode v2's local HTTP + SSE API on 127.0.0.1:4096.
-type OpenCodeClient struct {
+// Client speaks OpenCode v2's local HTTP + SSE API on 127.0.0.1:4096.
+type Client struct {
 	baseURL    string
 	authHeader string
 	httpClient *http.Client
 	streamHTTP *http.Client
 }
 
-func NewOpenCodeClient(baseURL, username, password string) *OpenCodeClient {
+func NewClient(baseURL, username, password string) *Client {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = "http://127.0.0.1:4096"
 	}
@@ -33,7 +35,7 @@ func NewOpenCodeClient(baseURL, username, password string) *OpenCodeClient {
 	if password != "" {
 		authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	}
-	return &OpenCodeClient{
+	return &Client{
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		authHeader: authHeader,
 		httpClient: &http.Client{Timeout: 60 * time.Second},
@@ -41,15 +43,15 @@ func NewOpenCodeClient(baseURL, username, password string) *OpenCodeClient {
 	}
 }
 
-func (c *OpenCodeClient) BaseURL() string {
+func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
-func (c *OpenCodeClient) AuthHeader() string {
+func (c *Client) AuthHeader() string {
 	return c.authHeader
 }
 
-func (c *OpenCodeClient) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
+func (c *Client) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {
 	var r io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -73,7 +75,7 @@ func (c *OpenCodeClient) newRequest(ctx context.Context, method, path string, bo
 }
 
 // HealthCheck probes OpenCode's lightweight GET /api/config endpoint.
-func (c *OpenCodeClient) HealthCheck(ctx context.Context) error {
+func (c *Client) HealthCheck(ctx context.Context) error {
 	hCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, err := c.newRequest(hCtx, http.MethodGet, "/api/config", nil)
@@ -92,7 +94,7 @@ func (c *OpenCodeClient) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
-type OCSession struct {
+type Session struct {
 	ID       string `json:"id"`
 	Title    string `json:"title,omitempty"`
 	Location struct {
@@ -100,7 +102,7 @@ type OCSession struct {
 	} `json:"location,omitempty"`
 }
 
-func (c *OpenCodeClient) CreateSession(ctx context.Context, title, directory string) (*OCSession, error) {
+func (c *Client) CreateSession(ctx context.Context, title, directory string) (*Session, error) {
 	payload := map[string]any{}
 	if strings.TrimSpace(title) != "" {
 		payload["title"] = strings.TrimSpace(title)
@@ -122,14 +124,13 @@ func (c *OpenCodeClient) CreateSession(ctx context.Context, title, directory str
 		return nil, fmt.Errorf("opencode create session failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var wrap struct {
-		Data OCSession `json:"data"`
+		Data Session `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
 		return nil, fmt.Errorf("decode opencode session: %w", err)
 	}
 	if wrap.Data.ID == "" {
-		// Compatibility fallback if response is un-wrapped.
-		var direct OCSession
+		var direct Session
 		if json.Unmarshal(raw, &direct) == nil && direct.ID != "" {
 			return &direct, nil
 		}
@@ -138,12 +139,12 @@ func (c *OpenCodeClient) CreateSession(ctx context.Context, title, directory str
 	return &wrap.Data, nil
 }
 
-type OCFileAttachment struct {
+type FileAttachment struct {
 	URI  string `json:"uri"`
 	Name string `json:"name,omitempty"`
 }
 
-func (c *OpenCodeClient) SendPrompt(ctx context.Context, sessionID, text string, files []OCFileAttachment) error {
+func (c *Client) SendPrompt(ctx context.Context, sessionID, text string, files []FileAttachment) error {
 	payload := map[string]any{
 		"text": text,
 	}
@@ -166,7 +167,7 @@ func (c *OpenCodeClient) SendPrompt(ctx context.Context, sessionID, text string,
 	return nil
 }
 
-func (c *OpenCodeClient) WaitSession(ctx context.Context, sessionID string) error {
+func (c *Client) WaitSession(ctx context.Context, sessionID string) error {
 	req, err := c.newRequest(ctx, http.MethodPost, "/api/experimental/session/"+url.PathEscape(sessionID)+"/wait", nil)
 	if err != nil {
 		return err
@@ -183,7 +184,7 @@ func (c *OpenCodeClient) WaitSession(ctx context.Context, sessionID string) erro
 	return nil
 }
 
-func (c *OpenCodeClient) InterruptSession(ctx context.Context, sessionID string) (bool, error) {
+func (c *Client) InterruptSession(ctx context.Context, sessionID string) (bool, error) {
 	req, err := c.newRequest(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil)
 	if err != nil {
 		return false, err
@@ -204,19 +205,19 @@ func (c *OpenCodeClient) InterruptSession(ctx context.Context, sessionID string)
 	return out.Interrupted, nil
 }
 
-type OCAssistantPart struct {
+type AssistantPart struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 	Name string `json:"name,omitempty"`
 }
 
-type OCSessionError struct {
+type SessionError struct {
 	Name    string         `json:"name,omitempty"`
 	Message string         `json:"message,omitempty"`
 	Data    map[string]any `json:"data,omitempty"`
 }
 
-func (e *OCSessionError) String() string {
+func (e *SessionError) String() string {
 	if e == nil {
 		return ""
 	}
@@ -232,16 +233,16 @@ func (e *OCSessionError) String() string {
 	return "session execution failed"
 }
 
-type OCMessage struct {
-	ID      string            `json:"id"`
-	Type    string            `json:"type"`
-	Text    string            `json:"text,omitempty"`
-	Content []OCAssistantPart `json:"content,omitempty"`
-	Outcome string            `json:"outcome,omitempty"`
-	Error   *OCSessionError   `json:"error,omitempty"`
+type Message struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Text    string          `json:"text,omitempty"`
+	Content []AssistantPart `json:"content,omitempty"`
+	Outcome string          `json:"outcome,omitempty"`
+	Error   *SessionError   `json:"error,omitempty"`
 }
 
-func (c *OpenCodeClient) ListMessages(ctx context.Context, sessionID string, limit int) ([]OCMessage, error) {
+func (c *Client) ListMessages(ctx context.Context, sessionID string, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -260,7 +261,7 @@ func (c *OpenCodeClient) ListMessages(ctx context.Context, sessionID string, lim
 		return nil, fmt.Errorf("opencode list messages failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var wrap struct {
-		Data []OCMessage `json:"data"`
+		Data []Message `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
 		return nil, fmt.Errorf("decode opencode messages: %w", err)
@@ -268,9 +269,9 @@ func (c *OpenCodeClient) ListMessages(ctx context.Context, sessionID string, lim
 	return wrap.Data, nil
 }
 
-// extractLatestTurnReply walks newest-first messages from ListMessages and returns the concatenated
+// ExtractLatestTurnReply walks newest-first messages from ListMessages and returns the concatenated
 // assistant text from the most recent turn (stopping before the previous user prompt), plus any error.
-func extractLatestTurnReply(descMsgs []OCMessage) (text string, errMsg string, outcome string) {
+func ExtractLatestTurnReply(descMsgs []Message) (text string, errMsg string, outcome string) {
 	var chunks []string
 	for _, m := range descMsgs {
 		switch m.Type {
@@ -295,32 +296,30 @@ func extractLatestTurnReply(descMsgs []OCMessage) (text string, errMsg string, o
 				chunks = append(chunks, strings.Join(parts, ""))
 			}
 		case "user":
-			// Stop at the user message that triggered this turn once we've seen assistant output or an idle marker.
 			if len(chunks) > 0 || outcome != "" || errMsg != "" {
 				goto done
 			}
 		}
 	}
 done:
-	// Reverse chunks because descMsgs is newest-first.
 	for i, j := 0, len(chunks)-1; i < j; i, j = i+1, j-1 {
 		chunks[i], chunks[j] = chunks[j], chunks[i]
 	}
 	return strings.TrimSpace(strings.Join(chunks, "\n\n")), errMsg, outcome
 }
 
-// OCEvent represents one parsed event frame from OpenCode v2's GET /api/event SSE stream.
-type OCEvent struct {
+// Event represents one parsed event frame from OpenCode v2's GET /api/event SSE stream.
+type Event struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
 
-type OCEventStream struct {
+type EventStream struct {
 	resp    *http.Response
 	scanner *bufio.Scanner
 }
 
-func (s *OCEventStream) Close() error {
+func (s *EventStream) Close() error {
 	if s == nil || s.resp == nil || s.resp.Body == nil {
 		return nil
 	}
@@ -328,7 +327,7 @@ func (s *OCEventStream) Close() error {
 }
 
 // Next reads the next SSE event payload from OpenCode's /api/event stream.
-func (s *OCEventStream) Next() (*OCEvent, error) {
+func (s *EventStream) Next() (*Event, error) {
 	var dataLines []string
 	for s.scanner.Scan() {
 		line := s.scanner.Text()
@@ -338,7 +337,7 @@ func (s *OCEventStream) Next() (*OCEvent, error) {
 			}
 			payload := strings.Join(dataLines, "\n")
 			dataLines = nil
-			var ev OCEvent
+			var ev Event
 			if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 				continue
 			}
@@ -358,7 +357,7 @@ func (s *OCEventStream) Next() (*OCEvent, error) {
 }
 
 // SubscribeEvents opens OpenCode's /api/event SSE stream filtered to session execution & text events.
-func (c *OpenCodeClient) SubscribeEvents(ctx context.Context) (*OCEventStream, error) {
+func (c *Client) SubscribeEvents(ctx context.Context) (*EventStream, error) {
 	return c.SubscribeEventTypes(ctx, []string{
 		"session.execution.started",
 		"session.execution.succeeded",
@@ -371,7 +370,7 @@ func (c *OpenCodeClient) SubscribeEvents(ctx context.Context) (*OCEventStream, e
 }
 
 // SubscribeEventTypes opens OpenCode's /api/event SSE stream filtered to explicit event types.
-func (c *OpenCodeClient) SubscribeEventTypes(ctx context.Context, types []string) (*OCEventStream, error) {
+func (c *Client) SubscribeEventTypes(ctx context.Context, types []string) (*EventStream, error) {
 	q := url.Values{}
 	for _, t := range types {
 		if strings.TrimSpace(t) != "" {
@@ -398,11 +397,11 @@ func (c *OpenCodeClient) SubscribeEventTypes(ctx context.Context, types []string
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	return &OCEventStream{resp: resp, scanner: sc}, nil
+	return &EventStream{resp: resp, scanner: sc}, nil
 }
 
-// OCPermissionRequest mirrors OpenCode v2's Permission.Request payload.
-type OCPermissionRequest struct {
+// PermissionRequest mirrors OpenCode v2's Permission.Request payload.
+type PermissionRequest struct {
 	ID        string         `json:"id"`
 	SessionID string         `json:"sessionID"`
 	Action    string         `json:"action"`
@@ -412,8 +411,22 @@ type OCPermissionRequest struct {
 	Message   string         `json:"message,omitempty"`
 }
 
+// ExtractShellCommand returns the normalized shell command text across Resources and Metadata fields.
+func (req PermissionRequest) ExtractShellCommand() string {
+	var parts []string
+	parts = append(parts, req.Resources...)
+	if req.Metadata != nil {
+		for _, k := range []string{"command", "cmd", "script"} {
+			if v, ok := req.Metadata[k].(string); ok && strings.TrimSpace(v) != "" {
+				parts = append(parts, v)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 // ListPendingPermissions queries GET /api/permission/request for pending approvals across all sessions.
-func (c *OpenCodeClient) ListPendingPermissions(ctx context.Context) ([]OCPermissionRequest, error) {
+func (c *Client) ListPendingPermissions(ctx context.Context) ([]PermissionRequest, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/api/permission/request", nil)
 	if err != nil {
 		return nil, err
@@ -428,7 +441,7 @@ func (c *OpenCodeClient) ListPendingPermissions(ctx context.Context) ([]OCPermis
 		return nil, fmt.Errorf("opencode list permissions failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var wrap struct {
-		Data []OCPermissionRequest `json:"data"`
+		Data []PermissionRequest `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
 		return nil, fmt.Errorf("decode opencode permissions: %w", err)
@@ -437,7 +450,7 @@ func (c *OpenCodeClient) ListPendingPermissions(ctx context.Context) ([]OCPermis
 }
 
 // ReplyPermission answers a pending OpenCode v2 permission request (`decision`: "once" | "always" | "reject").
-func (c *OpenCodeClient) ReplyPermission(ctx context.Context, sessionID, requestID, decision, message string) error {
+func (c *Client) ReplyPermission(ctx context.Context, sessionID, requestID, decision, message string) error {
 	payload := map[string]any{
 		"decision": decision,
 	}
@@ -463,7 +476,7 @@ func (c *OpenCodeClient) ReplyPermission(ctx context.Context, sessionID, request
 
 // GenerateSessionText invokes OpenCode v2's stateless POST /api/session/{id}/generate endpoint,
 // which evaluates prompt against the session's current context and active model without mutating history.
-func (c *OpenCodeClient) GenerateSessionText(ctx context.Context, sessionID, prompt string) (string, error) {
+func (c *Client) GenerateSessionText(ctx context.Context, sessionID, prompt string) (string, error) {
 	path := fmt.Sprintf("/api/session/%s/generate", url.PathEscape(sessionID))
 	req, err := c.newRequest(ctx, http.MethodPost, path, map[string]string{
 		"prompt": prompt,

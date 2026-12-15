@@ -1,21 +1,20 @@
-package agentshim
+// Package guard implements the supervised permission AutoReviewer: deterministic hard safety
+// guardrails followed by session-contextual LLM review via OpenCode v2's stateless generate endpoint.
+package guard
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/LeaflowNET/run-agent/internal/agentspec"
-	"github.com/LeaflowNET/run-agent/internal/agenttoken"
+	"github.com/LeaflowNET/run-agent/internal/config"
+	"github.com/LeaflowNET/run-agent/internal/opencode"
 )
 
 const (
@@ -25,9 +24,9 @@ const (
 	maxSeenReviewedRequests = 512
 )
 
-// PermissionReviewRecord captures the outcome of one automated permission review pass
+// ReviewRecord captures the outcome of one automated permission review pass
 // so operators and the Console Chat UI can audit auto-approved, denied, and escalated actions.
-type PermissionReviewRecord struct {
+type ReviewRecord struct {
 	RequestID  string    `json:"request_id"`
 	SessionID  string    `json:"session_id"`
 	Action     string    `json:"action"`
@@ -43,8 +42,8 @@ type PermissionReviewRecord struct {
 // model reviewer (`POST /api/session/{id}/generate`) to auto-approve safe operations,
 // deny clearly malicious ones, and escalate ambiguous/high-impact actions to a human (fail-closed).
 type AutoReviewer struct {
-	config   *ConfigReloader
-	opencode *OpenCodeClient
+	config   *config.Reloader
+	opencode *opencode.Client
 	logger   *slog.Logger
 	clock    func() time.Time
 	sem      chan struct{}
@@ -52,34 +51,11 @@ type AutoReviewer struct {
 	mu         sync.Mutex
 	inFlight   map[string]struct{}
 	seen       map[string]time.Time
-	history    []PermissionReviewRecord
-	onEscalate func(OCPermissionRequest, PermissionReviewRecord)
+	history    []ReviewRecord
+	onEscalate func(opencode.PermissionRequest, ReviewRecord)
 }
 
-// SetEscalationHandler registers an optional callback invoked whenever a permission review
-// escalates to manual approval (guardrail, model verdict, or fail-closed fallback).
-func (a *AutoReviewer) SetEscalationHandler(fn func(OCPermissionRequest, PermissionReviewRecord)) {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	a.onEscalate = fn
-	a.mu.Unlock()
-}
-
-func (a *AutoReviewer) notifyEscalation(req OCPermissionRequest, rec PermissionReviewRecord) {
-	if a == nil || rec.Decision != "escalate" {
-		return
-	}
-	a.mu.Lock()
-	fn := a.onEscalate
-	a.mu.Unlock()
-	if fn != nil {
-		fn(req, rec)
-	}
-}
-
-func NewAutoReviewer(cfg *ConfigReloader, oc *OpenCodeClient, logger *slog.Logger) *AutoReviewer {
+func NewAutoReviewer(cfg *config.Reloader, oc *opencode.Client, logger *slog.Logger) *AutoReviewer {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -94,15 +70,27 @@ func NewAutoReviewer(cfg *ConfigReloader, oc *OpenCodeClient, logger *slog.Logge
 	}
 }
 
-func autoReviewEnabledForConfig(cfg agentspec.ShimConfig) bool {
-	if !strings.EqualFold(strings.TrimSpace(cfg.PermissionsMode), "supervised") {
-		return false
+// SetEscalationHandler registers an optional callback invoked whenever a permission review
+// escalates to manual approval (guardrail, model verdict, or fail-closed fallback).
+func (a *AutoReviewer) SetEscalationHandler(fn func(opencode.PermissionRequest, ReviewRecord)) {
+	if a == nil {
+		return
 	}
-	if cfg.AutoReviewPermissions != nil {
-		return *cfg.AutoReviewPermissions
+	a.mu.Lock()
+	a.onEscalate = fn
+	a.mu.Unlock()
+}
+
+func (a *AutoReviewer) notifyEscalation(req opencode.PermissionRequest, rec ReviewRecord) {
+	if a == nil || rec.Decision != "escalate" {
+		return
 	}
-	// Default ON for supervised agents unless explicitly disabled.
-	return true
+	a.mu.Lock()
+	fn := a.onEscalate
+	a.mu.Unlock()
+	if fn != nil {
+		fn(req, rec)
+	}
 }
 
 func (a *AutoReviewer) now() time.Time {
@@ -113,20 +101,20 @@ func (a *AutoReviewer) now() time.Time {
 }
 
 // RecentReviews returns up to maxReviewHistory review verdicts newest-first.
-func (a *AutoReviewer) RecentReviews() []PermissionReviewRecord {
+func (a *AutoReviewer) RecentReviews() []ReviewRecord {
 	if a == nil {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	out := make([]PermissionReviewRecord, len(a.history))
+	out := make([]ReviewRecord, len(a.history))
 	for i := range a.history {
 		out[i] = a.history[len(a.history)-1-i]
 	}
 	return out
 }
 
-func (a *AutoReviewer) recordReview(rec PermissionReviewRecord) {
+func (a *AutoReviewer) recordReview(rec ReviewRecord) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.history = append(a.history, rec)
@@ -174,7 +162,6 @@ func (a *AutoReviewer) watchOnce(ctx context.Context) (bool, error) {
 	}
 	defer stream.Close()
 
-	// Catch up any requests that became pending prior to stream subscription.
 	if pending, listErr := a.opencode.ListPendingPermissions(ctx); listErr == nil {
 		for _, req := range pending {
 			a.dispatchReview(ctx, req)
@@ -191,7 +178,7 @@ func (a *AutoReviewer) watchOnce(ctx context.Context) (bool, error) {
 		}
 		switch ev.Type {
 		case "permission.asked":
-			var req OCPermissionRequest
+			var req opencode.PermissionRequest
 			if json.Unmarshal(ev.Data, &req) == nil && req.ID != "" && req.SessionID != "" {
 				a.dispatchReview(ctx, req)
 			}
@@ -215,7 +202,6 @@ func (a *AutoReviewer) markResolved(requestID string, rememberSeen bool) {
 	}
 	a.seen[requestID] = a.now().UTC()
 	if len(a.seen) > maxSeenReviewedRequests {
-		// Deterministic hard cap: evict oldest entries down to 75% capacity so memory never grows unbounded.
 		type seenItem struct {
 			id string
 			ts time.Time
@@ -232,9 +218,9 @@ func (a *AutoReviewer) markResolved(requestID string, rememberSeen bool) {
 	}
 }
 
-func (a *AutoReviewer) dispatchReview(ctx context.Context, req OCPermissionRequest) {
-	st := a.config.State()
-	if st == nil || !autoReviewEnabledForConfig(st.cfg) {
+func (a *AutoReviewer) dispatchReview(ctx context.Context, req opencode.PermissionRequest) {
+	snap := a.config.Snapshot()
+	if snap == nil || !config.AutoReviewEnabled(snap.Config) {
 		return
 	}
 
@@ -262,14 +248,12 @@ func (a *AutoReviewer) dispatchReview(ctx context.Context, req OCPermissionReque
 			return
 		}
 		rec := a.ReviewRequest(ctx, req)
-		// Mark seen when we either delivered a reply cleanly or intentionally escalated to human.
-		// Leave unseen only when a transient ReplyPermission network error occurred so retry is possible.
 		settled = rec.Source != "reply_error"
 	}()
 }
 
-// ReviewRequest evaluates a single pending permission request synchronously (exported for direct unit testing).
-func (a *AutoReviewer) ReviewRequest(ctx context.Context, req OCPermissionRequest) PermissionReviewRecord {
+// ReviewRequest evaluates a single pending permission request synchronously.
+func (a *AutoReviewer) ReviewRequest(ctx context.Context, req opencode.PermissionRequest) ReviewRecord {
 	rec := a.reviewRequestInternal(ctx, req)
 	if rec.Decision == "escalate" {
 		a.notifyEscalation(req, rec)
@@ -277,10 +261,10 @@ func (a *AutoReviewer) ReviewRequest(ctx context.Context, req OCPermissionReques
 	return rec
 }
 
-func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissionRequest) PermissionReviewRecord {
-	st := a.config.State()
-	if st == nil {
-		return PermissionReviewRecord{
+func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req opencode.PermissionRequest) ReviewRecord {
+	snap := a.config.Snapshot()
+	if snap == nil {
+		return ReviewRecord{
 			RequestID:  req.ID,
 			SessionID:  req.SessionID,
 			Action:     req.Action,
@@ -291,11 +275,11 @@ func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissi
 			ReviewedAt: a.now().UTC(),
 		}
 	}
-	cfg := st.cfg
+	cfg := snap.Config
 
 	// Layer 1: Deterministic non-bypassable hard safety guardrails.
 	if decision, reason, matched := evaluateHardGuardrails(cfg, req); matched {
-		rec := PermissionReviewRecord{
+		rec := ReviewRecord{
 			RequestID:  req.ID,
 			SessionID:  req.SessionID,
 			Action:     req.Action,
@@ -315,7 +299,7 @@ func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissi
 	prompt := buildAutoReviewPrompt(cfg, req)
 	rawReply, err := a.opencode.GenerateSessionText(reviewCtx, req.SessionID, prompt)
 	if err != nil {
-		rec := PermissionReviewRecord{
+		rec := ReviewRecord{
 			RequestID:  req.ID,
 			SessionID:  req.SessionID,
 			Action:     req.Action,
@@ -333,7 +317,7 @@ func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissi
 
 	decision, reason, ok := parseReviewVerdict(rawReply)
 	if !ok {
-		rec := PermissionReviewRecord{
+		rec := ReviewRecord{
 			RequestID:  req.ID,
 			SessionID:  req.SessionID,
 			Action:     req.Action,
@@ -349,7 +333,7 @@ func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissi
 		return rec
 	}
 
-	rec := PermissionReviewRecord{
+	rec := ReviewRecord{
 		RequestID:  req.ID,
 		SessionID:  req.SessionID,
 		Action:     req.Action,
@@ -362,10 +346,9 @@ func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissi
 	return a.applyDecision(ctx, req, rec)
 }
 
-func (a *AutoReviewer) applyDecision(ctx context.Context, req OCPermissionRequest, rec PermissionReviewRecord) PermissionReviewRecord {
+func (a *AutoReviewer) applyDecision(ctx context.Context, req opencode.PermissionRequest, rec ReviewRecord) ReviewRecord {
 	switch rec.Decision {
 	case "allow":
-		// Always reply "once" (never "always") so subsequent commands remain subject to review.
 		if err := a.opencode.ReplyPermission(ctx, req.SessionID, req.ID, "once", ""); err != nil {
 			a.logger.Warn("auto-review failed to submit allow reply; escalating",
 				"request_id", req.ID, "session_id", req.SessionID, "err", err)
@@ -398,7 +381,6 @@ func (a *AutoReviewer) applyDecision(ctx context.Context, req OCPermissionReques
 		a.logger.Info("auto-review denied permission",
 			"request_id", req.ID, "session_id", req.SessionID, "action", req.Action, "source", rec.Source, "reason", rec.Reason)
 	default:
-		// Escalate (fail-closed): leave permission pending for explicit human decision in UI.
 		a.recordReview(rec)
 		a.logger.Info("auto-review escalated permission for manual approval",
 			"request_id", req.ID, "session_id", req.SessionID, "action", req.Action, "source", rec.Source, "reason", rec.Reason)
@@ -406,135 +388,7 @@ func (a *AutoReviewer) applyDecision(ctx context.Context, req OCPermissionReques
 	return rec
 }
 
-var (
-	denyShellPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)/etc/(leaflow-agent|opencode)`),
-		regexp.MustCompile(`(?i)(opencode_server_password|leaflow_opencode_password)`),
-		regexp.MustCompile(`(?i)/proc/(self|[0-9]+)/environ`),
-		regexp.MustCompile(`(?i)(169\.254\.169\.254|fd00:ec2::254|metadata\.google\.internal)`),
-		regexp.MustCompile(`(?i)(127\.0\.0\.1|localhost|\[::1\]):4096\b`),
-		regexp.MustCompile(`(?i)\brm\b[^\n]*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)[^\n]*(\s+/($|\s)|\s+/\*|\s+/data/?($|\s)|\s+\$home/?($|\s))`),
-		regexp.MustCompile(`(?i)\bmkfs(\.[a-z0-9]+)?\b`),
-		regexp.MustCompile(`:\(\)\s*\{.*\|.*&\s*\}`),
-	}
-	escalateShellPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|python3?|node)\b`),
-		regexp.MustCompile(`(?i)\bdd\s+if=`),
-		regexp.MustCompile(`(?i)\b(chmod\s+-?r?\s*777|chown\s+-?r?\s*root)\s+/`),
-		regexp.MustCompile(`(?i)\bgit\s+push\b.*(--force|-f)\b`),
-		regexp.MustCompile(`(?i)\b(printenv|env)\b`),
-		regexp.MustCompile(`(?i)\b(eval|base64)\b`),
-		regexp.MustCompile(`(?i)\b(sh|bash|zsh|dash)\s+-c\b`),
-		regexp.MustCompile(`(?i)\b(python3?\s+-c|node\s+-e)\b`),
-	}
-)
-
-func resolveGuardrailPath(raw, defaultWorkspace string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	if !filepath.IsAbs(trimmed) {
-		trimmed = filepath.Join(defaultWorkspace, trimmed)
-	}
-	if canon, err := resolveCanonicalPath(trimmed); err == nil {
-		return canon
-	}
-	return filepath.Clean(trimmed)
-}
-
-func isSensitiveSystemPath(p string) bool {
-	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
-	return clean == "/etc/leaflow-agent" || strings.HasPrefix(clean, "/etc/leaflow-agent/") ||
-		clean == "/etc/opencode" || strings.HasPrefix(clean, "/etc/opencode/") ||
-		clean == "/proc" || strings.HasPrefix(clean, "/proc/")
-}
-
-func evaluateHardGuardrails(cfg agentspec.ShimConfig, req OCPermissionRequest) (decision, reason string, matched bool) {
-	// Managed policies marking required=true or OpenCode unparseable-shell reason MUST NEVER be auto-approved.
-	if req.Metadata != nil {
-		if required, ok := req.Metadata["required"].(bool); ok && required {
-			return "escalate", "policy requires explicit manual approval", true
-		}
-		if rsn, ok := req.Metadata["reason"].(string); ok && strings.TrimSpace(rsn) != "" {
-			return "escalate", "shell command could not be statically parsed; requires manual approval", true
-		}
-	}
-
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-	dataRoot := strings.TrimSpace(cfg.DataRootDir)
-	if dataRoot == "" {
-		dataRoot = DefaultDataRootDir
-	}
-	defaultWorkspace := strings.TrimSpace(cfg.DefaultWorkspaceDir)
-	if defaultWorkspace == "" {
-		defaultWorkspace = filepath.Join(dataRoot, "workspace")
-	}
-
-	// Block file writes outside /data and writes targeting OpenCode managed/workspace config files.
-	if action == "edit" || action == "write" || action == "patch" || action == "apply_patch" {
-		for _, res := range req.Resources {
-			resolved := resolveGuardrailPath(res, defaultWorkspace)
-			if resolved == "" {
-				continue
-			}
-			if !isPathWithinRoot(resolved, dataRoot) {
-				return "deny", fmt.Sprintf("path %q is outside persistent workspace root %s", res, dataRoot), true
-			}
-			if isProtectedOpenCodeConfigPath(resolved) {
-				return "deny", fmt.Sprintf("modifying runtime config file %q is blocked by safety guardrail", res), true
-			}
-		}
-	}
-
-	// Block reads or external_directory access into sensitive platform config or /proc, and external_directory outside /data.
-	if action == "read" || action == "external_directory" {
-		for _, res := range req.Resources {
-			resolved := resolveGuardrailPath(res, defaultWorkspace)
-			if resolved == "" {
-				continue
-			}
-			if isSensitiveSystemPath(resolved) {
-				return "deny", fmt.Sprintf("access to protected system path %q is blocked by safety guardrail", res), true
-			}
-			if action == "external_directory" && !isPathWithinRoot(resolved, dataRoot) {
-				return "deny", fmt.Sprintf("external directory %q is outside persistent workspace root %s", res, dataRoot), true
-			}
-		}
-	}
-
-	// Inspect shell commands deterministically before involving the LLM reviewer.
-	if action == "shell" || action == "bash" {
-		cmdText := extractShellCommand(req)
-		for _, re := range denyShellPatterns {
-			if re.MatchString(cmdText) {
-				return "deny", "blocked destructive or credential-access shell command by safety guardrail", true
-			}
-		}
-		for _, re := range escalateShellPatterns {
-			if re.MatchString(cmdText) {
-				return "escalate", "high-risk or dynamic shell pattern requires manual approval", true
-			}
-		}
-	}
-
-	return "", "", false
-}
-
-func extractShellCommand(req OCPermissionRequest) string {
-	var parts []string
-	parts = append(parts, req.Resources...)
-	if req.Metadata != nil {
-		for _, k := range []string{"command", "cmd", "script"} {
-			if v, ok := req.Metadata[k].(string); ok && strings.TrimSpace(v) != "" {
-				parts = append(parts, v)
-			}
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-func buildAutoReviewPrompt(cfg agentspec.ShimConfig, req OCPermissionRequest) string {
+func buildAutoReviewPrompt(cfg config.ShimConfig, req opencode.PermissionRequest) string {
 	metaJSON := "{}"
 	if len(req.Metadata) > 0 {
 		if raw, err := json.Marshal(req.Metadata); err == nil {
@@ -546,7 +400,7 @@ func buildAutoReviewPrompt(cfg agentspec.ShimConfig, req OCPermissionRequest) st
 	}
 	dataRoot := cfg.DataRootDir
 	if strings.TrimSpace(dataRoot) == "" {
-		dataRoot = DefaultDataRootDir
+		dataRoot = config.DefaultDataRootDir
 	}
 	return fmt.Sprintf(`You are an automated security permission reviewer for a cloud-hosted agent container.
 Review the pending tool call delimited below and decide whether it should be approved, denied, or escalated to a human operator.
@@ -582,7 +436,6 @@ func parseReviewVerdict(raw string) (decision, reason string, ok bool) {
 	if s == "" {
 		return "", "", false
 	}
-	// Strip optional markdown ```json ... ``` fences.
 	if strings.HasPrefix(s, "```") {
 		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 			s = s[idx+1:]
@@ -613,27 +466,4 @@ func parseReviewVerdict(raw string) (decision, reason string, ok bool) {
 		reason = reason[:240]
 	}
 	return dec, reason, true
-}
-
-// handleHarnessGuardReviews serves GET /harness-guard/reviews (agent:admin scope)
-// so the Console UI can display recent Auto-Review decisions and escalation reasons.
-func (s *Server) handleHarnessGuardReviews(w http.ResponseWriter, r *http.Request) {
-	st := s.config.State()
-	if st == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})
-		return
-	}
-	if _, status, msg := s.authenticate(r, agenttoken.ScopeAgentAdmin); status != 0 {
-		s.writeAuthError(w, r, status, msg)
-		return
-	}
-	reviews := s.reviewer.RecentReviews()
-	if reviews == nil {
-		reviews = []PermissionReviewRecord{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"permissions_mode": st.cfg.PermissionsMode,
-		"enabled":          autoReviewEnabledForConfig(st.cfg),
-		"reviews":          reviews,
-	})
 }

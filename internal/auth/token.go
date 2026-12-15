@@ -1,16 +1,6 @@
-// Package agenttoken implements stateless, short-lived Ed25519 signed Bearer tokens
-// minted by central run-userapi (POST /api/v1/agents/{id}/session-token) and verified
-// strictly offline inside each Agent container's leaflow-agent-shim.
-//
-// Security properties:
-//   - Asymmetric split: run-userapi holds ONLY the Ed25519 private signing seed;
-//     Agent containers receive ONLY the 32-byte public verification key in shim.json.
-//     Compromise of any Agent container cannot forge session tokens for any Agent or project.
-//   - Domain-separated signing input ("leaflow-run-agent-session-v1\n") ensures zero
-//     cross-protocol replay with edgeticket tokens.
-//   - Narrow binding: every token is bound to (project_id, agent_id, scopes) and expires
-//     in <= 15 minutes by default.
-package agenttoken
+// Package auth implements dual offline Bearer authentication (Agent API keys +
+// stateless Ed25519 signed session tokens), caller Identity, and scope enforcement.
+package auth
 
 import (
 	"crypto/ed25519"
@@ -40,13 +30,13 @@ const (
 )
 
 var (
-	ErrInvalidKey       = errors.New("agenttoken: invalid ed25519 key")
-	ErrMalformedToken   = errors.New("agenttoken: malformed token")
-	ErrInvalidSignature = errors.New("agenttoken: invalid signature")
-	ErrExpiredToken     = errors.New("agenttoken: token expired")
-	ErrScopeMismatch    = errors.New("agenttoken: insufficient scope")
-	ErrAgentMismatch    = errors.New("agenttoken: token agent mismatch")
-	ErrInvalidScope     = errors.New("agenttoken: invalid scope")
+	ErrInvalidKey       = errors.New("auth: invalid ed25519 key")
+	ErrMalformedToken   = errors.New("auth: malformed token")
+	ErrInvalidSignature = errors.New("auth: invalid signature")
+	ErrExpiredToken     = errors.New("auth: token expired")
+	ErrScopeMismatch    = errors.New("auth: insufficient scope")
+	ErrAgentMismatch    = errors.New("auth: token agent mismatch")
+	ErrInvalidScope     = errors.New("auth: invalid scope")
 )
 
 // IsValidScope reports whether scope is an allowed Agent session/API-key scope.
@@ -117,7 +107,7 @@ type MintInput struct {
 	TTL       time.Duration
 }
 
-// Signer mints Ed25519-signed Agent session tokens on central run-userapi.
+// Signer mints Ed25519-signed Agent session tokens (used in tests and control-plane minting).
 type Signer struct {
 	priv ed25519.PrivateKey
 	now  func() time.Time

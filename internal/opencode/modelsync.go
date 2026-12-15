@@ -1,4 +1,4 @@
-package agentshim
+package opencode
 
 import (
 	"bytes"
@@ -20,12 +20,12 @@ import (
 )
 
 const (
-	DefaultBaseOpenCodeConfigPath     = "/etc/leaflow-agent/opencode.json"
-	DefaultOverrideOpenCodeConfigPath = "/etc/opencode/.base-override.json"
-	DefaultManagedOpenCodeConfigPath  = "/etc/opencode/opencode.json"
-	DefaultModelSyncInterval          = 10 * time.Minute
-	DefaultConfigWatchInterval        = 1 * time.Second
-	maxModelsCatalogResponseBytes     = 4 << 20
+	DefaultBaseConfigPath     = "/etc/leaflow-agent/opencode.json"
+	DefaultOverrideConfigPath = "/etc/opencode/.base-override.json"
+	DefaultManagedConfigPath  = "/etc/opencode/opencode.json"
+	DefaultModelSyncInterval  = 10 * time.Minute
+	DefaultConfigWatchPeriod  = 1 * time.Second
+	maxModelsCatalogBytes     = 4 << 20
 )
 
 // ModelSyncOptions configures dynamic model discovery from configured OpenAI/Canopy gateways
@@ -65,15 +65,15 @@ type ModelSyncer struct {
 func NewModelSyncer(opts ModelSyncOptions) *ModelSyncer {
 	basePath := strings.TrimSpace(opts.BaseConfigPath)
 	if basePath == "" {
-		basePath = DefaultBaseOpenCodeConfigPath
+		basePath = DefaultBaseConfigPath
 	}
 	overridePath := strings.TrimSpace(opts.OverrideConfigPath)
-	if overridePath == "" && basePath == DefaultBaseOpenCodeConfigPath {
-		overridePath = DefaultOverrideOpenCodeConfigPath
+	if overridePath == "" && basePath == DefaultBaseConfigPath {
+		overridePath = DefaultOverrideConfigPath
 	}
 	managedPath := strings.TrimSpace(opts.ManagedConfigPath)
 	if managedPath == "" {
-		managedPath = DefaultManagedOpenCodeConfigPath
+		managedPath = DefaultManagedConfigPath
 	}
 	client := opts.HTTPClient
 	if client == nil {
@@ -93,7 +93,7 @@ func NewModelSyncer(opts ModelSyncOptions) *ModelSyncer {
 	}
 	watchInterval := opts.WatchInterval
 	if watchInterval <= 0 {
-		watchInterval = DefaultConfigWatchInterval
+		watchInterval = DefaultConfigWatchPeriod
 	}
 	return &ModelSyncer{
 		basePath:      basePath,
@@ -159,7 +159,6 @@ func (m *ModelSyncer) sync(ctx context.Context, forceFetch bool) (int, error) {
 	baseBytes, err := os.ReadFile(srcPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// Legacy pods may mount /etc/opencode/opencode.json directly without a separate base file.
 			return 0, nil
 		}
 		return 0, fmt.Errorf("read base opencode config %s: %w", srcPath, err)
@@ -175,7 +174,6 @@ func (m *ModelSyncer) sync(ctx context.Context, forceFetch bool) (int, error) {
 	var fetchErr error
 
 	if providers, ok := cfg["providers"].(map[string]any); ok {
-		// Drop legacy litellm alias when canopy is configured directly.
 		if _, hasCanopy := providers["canopy"]; hasCanopy {
 			delete(providers, "litellm")
 		}
@@ -207,7 +205,6 @@ func (m *ModelSyncer) sync(ctx context.Context, forceFetch bool) (int, error) {
 						"err", err,
 					)
 					fetchErr = err
-					// Keep previous cached models if we have them so a transient outage never empties the picker.
 					m.mu.Lock()
 					discovered = m.cachedModels[cacheKey]
 					m.mu.Unlock()
@@ -403,8 +400,6 @@ func (m *ModelSyncer) fetchModels(ctx context.Context, providerID, baseURL, apiK
 	if err == nil {
 		return items, nil
 	}
-	// Canopy serves its public model catalog on /v1/models; if a key isn't ready yet or returned 401/403
-	// on a known Leaflow Canopy host, fall back to unauthenticated catalog discovery so the picker stays populated.
 	if apiKey != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden) && isLeaflowCanopyURL(providerID, baseURL) {
 		if pubItems, _, pubErr := m.doFetchModels(ctx, endpoint, ""); pubErr == nil {
 			return pubItems, nil
@@ -431,12 +426,12 @@ func (m *ModelSyncer) doFetchModels(ctx context.Context, endpoint, apiKey string
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, resp.StatusCode, fmt.Errorf("GET %s returned HTTP %d", endpoint, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsCatalogResponseBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsCatalogBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
-	if len(body) > maxModelsCatalogResponseBytes {
-		return nil, resp.StatusCode, fmt.Errorf("models catalog response exceeds %d bytes", maxModelsCatalogResponseBytes)
+	if len(body) > maxModelsCatalogBytes {
+		return nil, resp.StatusCode, fmt.Errorf("models catalog response exceeds %d bytes", maxModelsCatalogBytes)
 	}
 	var env discoveredModelsEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
@@ -477,8 +472,6 @@ func isChatAgentModel(item discoveredModelItem) bool {
 			return false
 		}
 	}
-	// When the gateway exposes structured capabilities (like Canopy), require tool-calling support
-	// so non-agent roleplay / classifier models do not pollute the coding harness model list.
 	if item.Capabilities != nil {
 		if item.Capabilities.FunctionCalling == nil || !*item.Capabilities.FunctionCalling {
 			return false
@@ -536,8 +529,6 @@ func buildOpenCodeModelsMap(providerID string, items []discoveredModelItem) map[
 		}
 		entry["capabilities"] = caps
 
-		// Route Canopy models to their native OpenCode v2 protocol packages when supported
-		// (e.g. Claude -> Anthropic Messages API for prompt caching, GPT -> OpenAI Responses API).
 		if isCanopy && len(item.SupportedEndpoints) > 0 {
 			lowID := strings.ToLower(id)
 			switch {
@@ -604,17 +595,14 @@ func mergeProviderModels(existingRaw any, discovered map[string]any) map[string]
 		}
 		baseMap, hasDiscovered := merged[id].(map[string]any)
 		if !hasDiscovered {
-			// User-configured explicit model not in /v1/models: preserve it verbatim.
 			merged[id] = overrideMap
 			continue
 		}
-		// Keep discovered capabilities/limits/protocol while letting explicit base keys win.
 		combined := make(map[string]any, len(baseMap)+len(overrideMap))
 		for k, v := range baseMap {
 			combined[k] = v
 		}
 		for k, v := range overrideMap {
-			// Don't clobber discovered display name when base only set name == id placeholder.
 			if k == "name" {
 				if s, isStr := v.(string); isStr && s == id {
 					continue

@@ -1,4 +1,6 @@
-package agentshim
+// Package harness implements the authenticated `/harness/*` and `/opencode/*` reverse proxy
+// to the loopback OpenCode v2 server with strict `/data` workspace jailing and policy guardrails.
+package harness
 
 import (
 	"bytes"
@@ -12,7 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/LeaflowNET/run-agent/internal/agenttoken"
+	"github.com/LeaflowNET/run-agent/internal/auth"
+	"github.com/LeaflowNET/run-agent/internal/config"
+	"github.com/LeaflowNET/run-agent/internal/opencode"
 )
 
 const maxInspectedProxyBodyBytes = 2 << 20
@@ -41,19 +45,33 @@ var inspectedPathKeys = map[string]struct{}{
 	"to":          {},
 }
 
-// handleHarnessProxy reverse-proxies authenticated `/harness/*` and `/opencode/*` traffic to the
-// local OpenCode harness `/api/*` HTTP & SSE surface while strictly jailing all requested paths under `/data`
-// and enforcing permissions_mode guardrails on interactive PTY, MCP/automation, and config mutation endpoints.
-func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
-	st := s.config.State()
-	if st == nil {
+// Proxy reverse-proxies authenticated `/harness/*` and `/opencode/*` HTTP & SSE requests
+// to local OpenCode v2 while enforcing permissions_mode guardrails and `/data` path jailing.
+type Proxy struct {
+	config   *config.Reloader
+	auth     *auth.Authenticator
+	opencode *opencode.Client
+}
+
+func NewProxy(reloader *config.Reloader, authenticator *auth.Authenticator, oc *opencode.Client) *Proxy {
+	return &Proxy{
+		config:   reloader,
+		auth:     authenticator,
+		opencode: oc,
+	}
+}
+
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	snap := p.config.Snapshot()
+	if snap == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent shim not configured"})
 		return
 	}
-	if _, status, msg := s.authenticate(r, agenttoken.ScopeAgentAdmin); status != 0 {
-		s.writeAuthError(w, r, status, msg)
+	if _, status, msg := p.auth.Authenticate(r, auth.ScopeAgentAdmin); status != 0 {
+		p.auth.WriteError(w, r, status, msg)
 		return
 	}
+	cfg := snap.Config
 
 	subpath := r.URL.Path
 	switch {
@@ -71,7 +89,7 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 	cleanSubpath := filepath.Clean(subpath)
 
 	// 1. Block platform-managed config/credential/automation/MCP mutations and restricted shell/PTY/FS endpoints.
-	if err := enforceHarnessEndpointPolicy(r.Method, cleanSubpath, st.cfg.PermissionsMode); err != nil {
+	if err := enforceHarnessEndpointPolicy(r.Method, cleanSubpath, cfg.PermissionsMode); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": map[string]string{
 				"code":    "FORBIDDEN_ENDPOINT",
@@ -82,7 +100,7 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Enforce strict `/data` workspace jail & policy checks on headers, query params, URL path segments, and JSON bodies.
-	if err := validateDirectoryJail(r, cleanSubpath, st.cfg.PermissionsMode, st.cfg.DataRootDir, st.cfg.DefaultWorkspaceDir); err != nil {
+	if err := validateDirectoryJail(r, cleanSubpath, cfg.PermissionsMode, cfg.DataRootDir, cfg.DefaultWorkspaceDir); err != nil {
 		status := http.StatusForbidden
 		code := "FORBIDDEN_DIRECTORY"
 		if errors.Is(err, errProxyBodyTooLarge) {
@@ -101,7 +119,7 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := url.Parse(s.opencode.BaseURL())
+	target, err := url.Parse(p.opencode.BaseURL())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "invalid OpenCode harness upstream url"})
 		return
@@ -112,7 +130,7 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 		upstreamPath = "/api"
 	}
 
-	proxy := &httputil.ReverseProxy{
+	rp := &httputil.ReverseProxy{
 		FlushInterval: -1, // Zero-buffering flush for SSE streams.
 		Director: func(outReq *http.Request) {
 			outReq.URL.Scheme = target.Scheme
@@ -122,11 +140,10 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 			outReq.URL.RawQuery = r.URL.RawQuery
 			outReq.Host = target.Host
 
-			// Normalize all external directory headers into a single vetted canonical upstream header.
 			var chosenDir string
 			for _, hdr := range []string{"X-Agent-Directory", "X-Workspace-Directory", "X-OpenCode-Directory"} {
 				if vals := outReq.Header.Values(hdr); len(vals) > 0 && chosenDir == "" {
-					if decoded, err := decodeAndCanonicalizeDir(vals[0], st.cfg.DefaultWorkspaceDir); err == nil {
+					if decoded, err := decodeAndCanonicalizeDir(vals[0], cfg.DefaultWorkspaceDir); err == nil {
 						chosenDir = decoded
 					}
 				}
@@ -136,13 +153,11 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 				outReq.Header.Set("X-OpenCode-Directory", chosenDir)
 			}
 			outReq.Header.Del("Authorization")
-			if auth := s.opencode.AuthHeader(); auth != "" {
-				outReq.Header.Set("Authorization", auth)
+			if hdr := p.opencode.AuthHeader(); hdr != "" {
+				outReq.Header.Set("Authorization", hdr)
 			}
 			// Strip browser cross-site / CSRF fetch metadata, cookies, and external forwarded host headers
-			// before proxying to loopback OpenCode (:4096). Shim has already authenticated the caller via
-			// non-cookie Bearer token and owns external CORS headers; forwarding Sec-Fetch-Site: cross-site
-			// or external Origin triggers OpenCode's built-in loopback CSRF guard (403 ForbiddenError).
+			// before proxying to loopback OpenCode (:4096).
 			for _, hdr := range []string{
 				"Origin",
 				"Referer",
@@ -176,15 +191,13 @@ func (s *Server) handleHarnessProxy(w http.ResponseWriter, r *http.Request) {
 			})
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	rp.ServeHTTP(w, r)
 }
 
 func isMutationMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
-// isAllowedMCPLifecycleAction permits safe POST reconnect/disconnect toggles on existing
-// control-plane-managed MCP servers while keeping add/edit/delete mutations strictly blocked.
 func isAllowedMCPLifecycleAction(method, lowCleanSubpath string) bool {
 	if method != http.MethodPost {
 		return false
@@ -206,15 +219,11 @@ func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 	low := strings.ToLower(cleanSubpath)
 	mutating := isMutationMethod(method)
 
-	// Always block credential reads/writes via proxy (never leak stored provider secrets).
 	if low == "/credential" || strings.HasPrefix(low, "/credential/") ||
 		low == "/experimental/credential" || strings.HasPrefix(low, "/experimental/credential/") {
 		return fmt.Errorf("harness credential endpoints are managed through the control plane API")
 	}
 
-	// Never allow harness proxy callers to mutate platform-managed config, MCP server definitions,
-	// automations, saved permissions, or session shell environments.
-	// Safe lifecycle reconnect/disconnect actions on already-configured MCP servers ARE allowed.
 	if mutating {
 		if isAllowedMCPLifecycleAction(method, low) {
 			return nil
@@ -231,7 +240,6 @@ func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 		}
 	}
 
-	// Under restricted permissions modes (supervised / read_only), block ALL interactive shell/PTY/terminal routes.
 	if permissionsMode != "" && permissionsMode != "autonomous" {
 		if low == "/pty" || strings.HasPrefix(low, "/pty/") ||
 			low == "/experimental/pty" || strings.HasPrefix(low, "/experimental/pty/") ||
@@ -242,7 +250,6 @@ func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 		}
 	}
 
-	// Under read_only mode, block direct filesystem mutation endpoints.
 	if permissionsMode == "read_only" && mutating {
 		if strings.HasPrefix(low, "/fs/") || strings.HasPrefix(low, "/experimental/fs/") {
 			return fmt.Errorf("filesystem write endpoints are disabled under permissions_mode=read_only")
@@ -250,21 +257,6 @@ func enforceHarnessEndpointPolicy(method, cleanSubpath, permissionsMode string) 
 	}
 
 	return nil
-}
-
-func isProtectedOpenCodeConfigPath(candidate string) bool {
-	clean := strings.ToLower(filepath.ToSlash(filepath.Clean(candidate)))
-	base := filepath.Base(clean)
-	if base == "opencode.json" || base == "opencode.jsonc" {
-		return true
-	}
-	if strings.Contains(clean, "/.opencode/") || strings.HasSuffix(clean, "/.opencode") {
-		return true
-	}
-	if strings.HasPrefix(clean, "/etc/opencode") || strings.HasPrefix(clean, "/etc/leaflow-agent") {
-		return true
-	}
-	return false
 }
 
 func decodeAndCanonicalizeDir(rawVal, defaultWorkspace string) (string, error) {
@@ -276,8 +268,6 @@ func decodeAndCanonicalizeDir(rawVal, defaultWorkspace string) (string, error) {
 		return "", fmt.Errorf("invalid NUL byte in path")
 	}
 	low := strings.ToLower(val)
-	// Reject double-encoding (%25), encoded dots (%2e), and backslashes (%5c).
-	// Allow single-encoded %2f because official OpenCode v2 clients send encodeURIComponent(dir).
 	if strings.Contains(low, "%25") || strings.Contains(low, "%2e") || strings.Contains(low, "%5c") {
 		return "", fmt.Errorf("encoded path traversal sequence rejected")
 	}
@@ -299,7 +289,7 @@ func decodeAndCanonicalizeDir(rawVal, defaultWorkspace string) (string, error) {
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(defaultWorkspace, candidate)
 	}
-	return resolveCanonicalPath(candidate)
+	return config.ResolveCanonicalPath(candidate)
 }
 
 func checkJailedPath(rawVal, dataRoot, defaultWorkspace string, blockProtectedConfig bool) error {
@@ -307,7 +297,6 @@ func checkJailedPath(rawVal, dataRoot, defaultWorkspace string, blockProtectedCo
 	if val == "" {
 		return nil
 	}
-	// Allow non-file URIs such as data: or media: on prompt attachments (`files[].uri`).
 	low := strings.ToLower(val)
 	if strings.HasPrefix(low, "data:") || strings.HasPrefix(low, "media:") ||
 		strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
@@ -317,10 +306,13 @@ func checkJailedPath(rawVal, dataRoot, defaultWorkspace string, blockProtectedCo
 	if err != nil {
 		return err
 	}
-	if !isPathWithinRoot(canonical, dataRoot) {
+	if !config.IsPathWithinRoot(canonical, dataRoot) {
 		return fmt.Errorf("requested path %q must be inside %s", rawVal, dataRoot)
 	}
-	if blockProtectedConfig && isProtectedOpenCodeConfigPath(canonical) {
+	if config.IsProtectedShimStatePath(canonical) {
+		return fmt.Errorf("access to internal platform state path %q is not permitted", rawVal)
+	}
+	if blockProtectedConfig && config.IsProtectedOpenCodeConfigPath(canonical) {
 		return fmt.Errorf("modifying OpenCode harness config file %q is not permitted", rawVal)
 	}
 	return nil
@@ -333,7 +325,6 @@ func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataR
 	isSessionMutation := mutating && (lowPath == "/session" || strings.HasPrefix(lowPath, "/session/")) &&
 		permissionsMode != "" && permissionsMode != "autonomous"
 
-	// 1. Validate EVERY value of all directory headers (prevents multi-header smuggling).
 	for _, hdr := range []string{"X-Agent-Directory", "X-Workspace-Directory", "X-OpenCode-Directory"} {
 		for _, dir := range r.Header.Values(hdr) {
 			if err := checkJailedPath(dir, dataRoot, defaultWorkspace, false); err != nil {
@@ -342,7 +333,6 @@ func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataR
 		}
 	}
 
-	// 2. Validate path-encoded segments on `/fs/read/*` and `/experimental/fs/*`.
 	for _, prefix := range []string{"/fs/read/", "/experimental/fs/read/"} {
 		if strings.HasPrefix(lowPath, prefix) {
 			seg := cleanSubpath[len(prefix):]
@@ -354,7 +344,6 @@ func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataR
 		}
 	}
 
-	// 3. Validate ALL path/directory query parameters (both absolute and relative).
 	q := r.URL.Query()
 	for k, vals := range q {
 		lk := strings.ToLower(strings.TrimSpace(k))
@@ -369,7 +358,6 @@ func validateDirectoryJail(r *http.Request, cleanSubpath, permissionsMode, dataR
 		}
 	}
 
-	// 4. Fail-closed recursive JSON inspection across all methods that carry a body.
 	if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
 		isJSON := ct == "" || strings.Contains(ct, "json")
@@ -433,4 +421,10 @@ func walkAndValidateJSONPaths(node any, dataRoot, defaultWorkspace string, block
 		}
 	}
 	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
 }

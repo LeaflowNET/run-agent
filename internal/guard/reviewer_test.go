@@ -1,4 +1,4 @@
-package agentshim
+package guard
 
 import (
 	"context"
@@ -10,8 +10,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/LeaflowNET/run-agent/internal/agentspec"
-	"github.com/LeaflowNET/run-agent/internal/agenttoken"
+	"github.com/LeaflowNET/run-agent/internal/config"
+	"github.com/LeaflowNET/run-agent/internal/opencode"
 )
 
 func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
@@ -23,6 +23,7 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 		generateReply  string
 		generateStatus = http.StatusOK
 		replies        []map[string]any
+		escalated      []string
 	)
 
 	mux := http.NewServeMux()
@@ -37,7 +38,8 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":"upstream timeout"}`))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{"text": rep},
 		})
 	})
@@ -54,8 +56,7 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	ocSrv := httptest.NewServer(mux)
 	defer ocSrv.Close()
 
-	adminKey := "lfag_live_admin_review_test_key_001"
-	reloader, err := NewStaticConfigReloader(agentspec.ShimConfig{
+	reloader, err := config.NewStaticReloader(config.ShimConfig{
 		AgentID:             "agt_review_test",
 		ProjectID:           "01900000-0000-7000-8000-000000000099",
 		Slug:                "review-bot",
@@ -65,28 +66,22 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 		DataRootDir:         "/data",
 		DefaultWorkspaceDir: "/data/workspace",
 		SessionsRootDir:     "/data/sessions",
-		APIKeys: []agentspec.ShimKeyEntry{
-			{
-				ID:        "k-admin",
-				SHA256Hex: sha256Hex(adminKey),
-				Scopes:    []string{agenttoken.ScopeAgentAdmin},
-			},
-		},
 	}, nil)
 	require.NoError(t, err)
 
-	ocClient := NewOpenCodeClient(ocSrv.URL, "opencode", "")
-	srv := NewServer(ServerOptions{
-		Config:   reloader,
-		OpenCode: ocClient,
+	ocClient := opencode.NewClient(ocSrv.URL, "opencode", "")
+	reviewer := NewAutoReviewer(reloader, ocClient, nil)
+	reviewer.SetEscalationHandler(func(req opencode.PermissionRequest, _ ReviewRecord) {
+		mu.Lock()
+		escalated = append(escalated, req.ID)
+		mu.Unlock()
 	})
-	reviewer := srv.Reviewer()
 
 	// 1. Safe shell command -> model allows -> replies decision="once" (never "always").
 	mu.Lock()
 	generateReply = "```json\n{\"decision\":\"allow\",\"reason\":\"Read-only git status inside workspace\"}\n```"
 	mu.Unlock()
-	rec1 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	rec1 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_01",
 		SessionID: "ses_01",
 		Action:    "shell",
@@ -103,7 +98,7 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	mu.Unlock()
 
 	// 2. Credential access (/etc/leaflow-agent/shim.json) -> blocked deterministically by guardrail WITHOUT calling LLM.
-	rec2 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	rec2 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_02",
 		SessionID: "ses_01",
 		Action:    "shell",
@@ -117,8 +112,27 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Equal(t, "reject", replies[1]["decision"])
 	mu.Unlock()
 
-	// 3. Edit outside /data -> denied deterministically by guardrail.
-	rec3 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	// 3. Access to internal shim state (/data/.leaflow/a2a_state.json) -> denied by guardrail (shell & read & edit).
+	recLeafShell := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
+		ID:        "per_02b",
+		SessionID: "ses_01",
+		Action:    "shell",
+		Resources: []string{"cat /data/.leaflow/a2a_state.json"},
+	})
+	require.Equal(t, "deny", recLeafShell.Decision)
+	require.Equal(t, "guardrail", recLeafShell.Source)
+
+	recLeafRead := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
+		ID:        "per_02c",
+		SessionID: "ses_01",
+		Action:    "read",
+		Resources: []string{"/data/.leaflow/a2a_state.json"},
+	})
+	require.Equal(t, "deny", recLeafRead.Decision)
+	require.Equal(t, "guardrail", recLeafRead.Source)
+
+	// 4. Edit outside /data -> denied deterministically by guardrail.
+	rec3 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_03",
 		SessionID: "ses_01",
 		Action:    "edit",
@@ -127,8 +141,8 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Equal(t, "deny", rec3.Decision)
 	require.Equal(t, "guardrail", rec3.Source)
 
-	// 4. High-risk curl | bash -> escalated by guardrail (NO reply submitted; stays pending for human).
-	rec4 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	// 5. High-risk curl | bash -> escalated by guardrail (NO reply submitted; stays pending for human).
+	rec4 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_04",
 		SessionID: "ses_01",
 		Action:    "shell",
@@ -137,11 +151,11 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Equal(t, "escalate", rec4.Decision)
 	require.Equal(t, "guardrail", rec4.Source)
 	mu.Lock()
-	require.Len(t, replies, 3, "escalated requests must stay pending for human approval")
+	require.Len(t, replies, 5, "escalated requests must stay pending for human approval")
 	mu.Unlock()
 
-	// 5. Policy metadata.required=true -> escalated without invoking model.
-	rec5 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	// 6. Policy metadata.required=true -> escalated without invoking model.
+	rec5 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_05",
 		SessionID: "ses_01",
 		Action:    "shell",
@@ -151,11 +165,11 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Equal(t, "escalate", rec5.Decision)
 	require.Equal(t, "guardrail", rec5.Source)
 
-	// 6. Fail-closed when model reviewer returns error or invalid JSON -> escalate without replying.
+	// 7. Fail-closed when model reviewer returns error or invalid JSON -> escalate without replying.
 	mu.Lock()
 	generateStatus = http.StatusServiceUnavailable
 	mu.Unlock()
-	rec6 := reviewer.ReviewRequest(context.Background(), OCPermissionRequest{
+	rec6 := reviewer.ReviewRequest(context.Background(), opencode.PermissionRequest{
 		ID:        "per_06",
 		SessionID: "ses_01",
 		Action:    "shell",
@@ -164,30 +178,13 @@ func TestAutoReviewerGuardrailsModelVerdictsAndFailClosed(t *testing.T) {
 	require.Equal(t, "escalate", rec6.Decision)
 	require.Equal(t, "fallback", rec6.Source)
 	mu.Lock()
-	require.Len(t, replies, 3, "failed model review must fail-closed (escalate, not auto-allow)")
+	require.Len(t, replies, 5, "failed model review must fail-closed (escalate, not auto-allow)")
+	require.Equal(t, []string{"per_04", "per_05", "per_06"}, escalated)
 	mu.Unlock()
 
-	// 7. Authenticated GET /harness-guard/reviews returns newest-first audit trail.
-	reqUnauth := httptest.NewRequest(http.MethodGet, "/harness-guard/reviews", nil)
-	recUnauth := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(recUnauth, reqUnauth)
-	require.Equal(t, http.StatusUnauthorized, recUnauth.Code)
-
-	reqAuth := httptest.NewRequest(http.MethodGet, "/harness-guard/reviews", nil)
-	reqAuth.Header.Set("Authorization", "Bearer "+adminKey)
-	recAuth := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(recAuth, reqAuth)
-	require.Equal(t, http.StatusOK, recAuth.Code, recAuth.Body.String())
-
-	var auditResp struct {
-		PermissionsMode string                   `json:"permissions_mode"`
-		Enabled         bool                     `json:"enabled"`
-		Reviews         []PermissionReviewRecord `json:"reviews"`
-	}
-	require.NoError(t, json.Unmarshal(recAuth.Body.Bytes(), &auditResp))
-	require.Equal(t, "supervised", auditResp.PermissionsMode)
-	require.True(t, auditResp.Enabled)
-	require.Len(t, auditResp.Reviews, 6)
-	require.Equal(t, "per_06", auditResp.Reviews[0].RequestID)
-	require.Equal(t, "per_01", auditResp.Reviews[5].RequestID)
+	// 8. RecentReviews returns newest-first audit trail.
+	recent := reviewer.RecentReviews()
+	require.Len(t, recent, 8)
+	require.Equal(t, "per_06", recent[0].RequestID)
+	require.Equal(t, "per_01", recent[7].RequestID)
 }

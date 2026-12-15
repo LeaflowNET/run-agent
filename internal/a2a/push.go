@@ -1,4 +1,4 @@
-package agentshim
+package a2a
 
 import (
 	"bytes"
@@ -18,46 +18,56 @@ import (
 )
 
 const (
-	defaultPushWorkers       = 2
+	defaultPushWorkers       = 4
 	defaultPushQueueSize     = 128
 	defaultPushHTTPTimeout   = 10 * time.Second
 	maxPushURLBytes          = 2048
+	maxPushIDBytes           = 128
+	maxPushTokenBytes        = 512
+	maxPushAuthSchemeBytes   = 64
+	maxPushAuthCredsBytes    = 2048
 	maxPushRedirects         = 3
 	maxPushResponseDrainSize = 4 << 10
 )
 
 var (
+	errPushBlocked = errors.New("push notification destination blocked by security policy")
+
+	// Initial delivery + 2 delayed retries (3 total attempts).
 	defaultPushRetryBackoffs = []time.Duration{
 		1 * time.Second,
 		4 * time.Second,
-		15 * time.Second,
 	}
 
-	// blockedPushPrefixes covers non-global IPv4/IPv6 ranges in addition to netip.Addr helpers.
 	blockedPushPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),       // "This" network (RFC 1122)
 		netip.MustParsePrefix("100.64.0.0/10"),   // Shared CGNAT (RFC 6598)
 		netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
 		netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 Relay Anycast (RFC 7526)
 		netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
 		netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
 		netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
 		netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Broadcast
+		netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated
 		netip.MustParsePrefix("64:ff9b::/96"),    // IPv4-IPv6 NAT64 well-known prefix
 		netip.MustParsePrefix("64:ff9b:1::/48"),  // IPv4-IPv6 NAT64 local-use prefix
 		netip.MustParsePrefix("100::/64"),        // Discard-Only
 		netip.MustParsePrefix("2001::/32"),       // Teredo tunneling
 		netip.MustParsePrefix("2001:db8::/32"),   // Documentation
 		netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling
+		netip.MustParsePrefix("fec0::/10"),       // Deprecated IPv6 site-local
 	}
 )
 
 func isPublicPushAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() ||
+	if !addr.IsGlobalUnicast() ||
+		addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
@@ -74,40 +84,56 @@ func isPublicPushAddr(addr netip.Addr) bool {
 	return true
 }
 
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidatePushURL enforces SSRF-safe webhook destination rules:
 // HTTPS-only (unless allowInsecureLocal is explicitly enabled for local tests),
-// no userinfo, and no loopback/private/link-local/metadata addresses.
+// no userinfo, no control characters, and no loopback/private/link-local/metadata/zoned addresses.
 func ValidatePushURL(rawURL string, allowInsecureLocal bool) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return errors.New("push notification url is required")
+		return fmt.Errorf("%w: push notification url is required", errPushBlocked)
 	}
 	if len(trimmed) > maxPushURLBytes {
-		return fmt.Errorf("push notification url exceeds %d bytes", maxPushURLBytes)
+		return fmt.Errorf("%w: push notification url exceeds %d bytes", errPushBlocked, maxPushURLBytes)
+	}
+	if hasControlChars(trimmed) {
+		return fmt.Errorf("%w: push notification url contains invalid control characters", errPushBlocked)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid push notification url: %w", err)
+		return fmt.Errorf("%w: invalid push notification url: %v", errPushBlocked, err)
 	}
 	if u.User != nil {
-		return errors.New("push notification url must not contain embedded credentials")
+		return fmt.Errorf("%w: push notification url must not contain embedded credentials", errPushBlocked)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if allowInsecureLocal {
 		if scheme != "https" && scheme != "http" {
-			return errors.New("push notification url must use https or http scheme")
+			return fmt.Errorf("%w: push notification url must use https or http scheme", errPushBlocked)
 		}
 	} else if scheme != "https" {
-		return errors.New("push notification url must use https scheme")
+		return fmt.Errorf("%w: push notification url must use https scheme", errPushBlocked)
 	}
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
-		return errors.New("push notification url must include a hostname")
+		return fmt.Errorf("%w: push notification url must include a hostname", errPushBlocked)
 	}
 	if allowInsecureLocal {
 		return nil
 	}
 
+	if strings.ContainsRune(host, '%') {
+		return fmt.Errorf("%w: IPv6 zone identifiers are not permitted in push notification host", errPushBlocked)
+	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	if lowerHost == "localhost" ||
 		strings.HasSuffix(lowerHost, ".localhost") ||
@@ -115,11 +141,37 @@ func ValidatePushURL(rawURL string, allowInsecureLocal bool) error {
 		strings.HasSuffix(lowerHost, ".internal") ||
 		lowerHost == "metadata" ||
 		lowerHost == "metadata.google.internal" {
-		return fmt.Errorf("push notification host %q is blocked by SSRF policy", host)
+		return fmt.Errorf("%w: push notification host %q is blocked by SSRF policy", errPushBlocked, host)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if !isPublicPushAddr(addr) {
-			return fmt.Errorf("push notification IP %q is not a public routable address", host)
+			return fmt.Errorf("%w: push notification IP %q is not a public routable address", errPushBlocked, host)
+		}
+	}
+	return nil
+}
+
+// ValidatePushConfig validates webhook URL, field lengths, and HTTP header safety
+// (rejecting CRLF / NUL / control characters before persistence).
+func ValidatePushConfig(cfg *TaskPushNotificationConfig, allowInsecureLocal bool) error {
+	if cfg == nil {
+		return errors.New("push notification config is required")
+	}
+	if err := ValidatePushURL(cfg.URL, allowInsecureLocal); err != nil {
+		return err
+	}
+	if len(cfg.ID) > maxPushIDBytes || hasControlChars(cfg.ID) {
+		return fmt.Errorf("push notification config id must be <= %d printable ASCII bytes", maxPushIDBytes)
+	}
+	if len(cfg.Token) > maxPushTokenBytes || hasControlChars(cfg.Token) {
+		return fmt.Errorf("push notification token must be <= %d printable bytes without control characters", maxPushTokenBytes)
+	}
+	if auth := normalizePushAuth(cfg.Authentication); auth != nil {
+		if len(auth.Scheme) > maxPushAuthSchemeBytes || hasControlChars(auth.Scheme) || strings.ContainsAny(auth.Scheme, " \t") {
+			return fmt.Errorf("push notification authentication scheme is invalid")
+		}
+		if len(auth.Credentials) > maxPushAuthCredsBytes || hasControlChars(auth.Credentials) {
+			return fmt.Errorf("push notification authentication credentials exceed limit or contain invalid characters")
 		}
 	}
 	return nil
@@ -139,11 +191,12 @@ type pushJob struct {
 	state   string
 	cfg     *TaskPushNotificationConfig
 	payload []byte
+	attempt int
 }
 
 // PushDispatcher delivers A2A v1.0 webhook push notifications asynchronously with
 // SSRF protection (dial-time IP verification & redirect guards), bounded queues,
-// lazy worker startup (0 goroutines at rest), and exponential retry backoff.
+// lazy worker startup (0 goroutines at rest), and timer-scheduled retries.
 type PushDispatcher struct {
 	allowInsecureLocal bool
 	workers            int
@@ -154,11 +207,12 @@ type PushDispatcher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	closed    bool
-	started   bool
-	queue     chan pushJob
-	wg        sync.WaitGroup
+	mu      sync.Mutex
+	closed  bool
+	started bool
+	queue   chan pushJob
+	timers  map[*time.Timer]struct{}
+	wg      sync.WaitGroup
 }
 
 func NewPushDispatcher(opts PushDispatcherOptions) *PushDispatcher {
@@ -188,7 +242,7 @@ func NewPushDispatcher(opts PushDispatcherOptions) *PushDispatcher {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy:                 nil, // Never bounce webhook deliveries through ambient proxies
+		Proxy:                 nil,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       30 * time.Second,
@@ -209,10 +263,9 @@ func NewPushDispatcher(opts PushDispatcherOptions) *PushDispatcher {
 			if len(ips) == 0 {
 				return nil, fmt.Errorf("no IP addresses resolved for push host %q", host)
 			}
-			// Fail-closed: EVERY resolved IP must be globally routable (prevents DNS rebinding / mixed records).
 			for _, ip := range ips {
 				if !isPublicPushAddr(ip) {
-					return nil, fmt.Errorf("push host %q resolved to non-public address %s", host, ip.String())
+					return nil, fmt.Errorf("%w: push host %q resolved to non-public address %s", errPushBlocked, host, ip.String())
 				}
 			}
 			var lastErr error
@@ -232,12 +285,11 @@ func NewPushDispatcher(opts PushDispatcherOptions) *PushDispatcher {
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxPushRedirects {
-				return fmt.Errorf("stopped after %d redirects", maxPushRedirects)
+				return fmt.Errorf("%w: stopped after %d redirects", errPushBlocked, maxPushRedirects)
 			}
 			if err := ValidatePushURL(req.URL.String(), opts.AllowInsecureLocal); err != nil {
 				return err
 			}
-			// Strip sensitive headers on cross-origin redirects.
 			orig := via[0].URL
 			if !strings.EqualFold(orig.Scheme, req.URL.Scheme) || !strings.EqualFold(orig.Host, req.URL.Host) {
 				req.Header.Del("Authorization")
@@ -257,6 +309,7 @@ func NewPushDispatcher(opts PushDispatcherOptions) *PushDispatcher {
 		ctx:                ctx,
 		cancel:             cancel,
 		queue:              make(chan pushJob, queueSize),
+		timers:             make(map[*time.Timer]struct{}),
 	}
 }
 
@@ -265,13 +318,12 @@ func (d *PushDispatcher) AllowInsecureLocal() bool {
 }
 
 // Enqueue schedules asynchronous webhook delivery for all push configs attached to task.
-// Marshals the A2A v1.0 StreamResponse (`{"task": ...}`) payload once and never blocks callers.
-func (d *PushDispatcher) Enqueue(task *A2ATask, configs []*TaskPushNotificationConfig) {
+func (d *PushDispatcher) Enqueue(task *Task, configs []*TaskPushNotificationConfig) {
 	if d == nil || task == nil || len(configs) == 0 {
 		return
 	}
 
-	raw, err := json.Marshal(A2AStreamEvent{Task: task})
+	raw, err := json.Marshal(StreamEvent{Task: task})
 	if err != nil {
 		d.logger.Warn("failed to marshal push notification payload", "task_id", task.ID, "err", err)
 		return
@@ -295,22 +347,26 @@ func (d *PushDispatcher) Enqueue(task *A2ATask, configs []*TaskPushNotificationC
 		if cfg == nil || strings.TrimSpace(cfg.URL) == "" {
 			continue
 		}
-		job := pushJob{
+		d.enqueueJob(pushJob{
 			taskID:  task.ID,
 			state:   task.Status.State,
 			cfg:     clonePushConfig(cfg),
 			payload: raw,
-		}
-		select {
-		case d.queue <- job:
-		default:
-			d.logger.Warn("push notification queue full; dropping delivery",
-				"task_id", task.ID, "config_id", cfg.ID, "state", task.Status.State)
-		}
+			attempt: 0,
+		})
 	}
 }
 
-// Close cancels in-flight webhook deliveries and waits for all background workers to exit cleanly.
+func (d *PushDispatcher) enqueueJob(job pushJob) {
+	select {
+	case d.queue <- job:
+	default:
+		d.logger.Warn("push notification queue full; dropping delivery",
+			"task_id", job.taskID, "config_id", job.cfg.ID, "state", job.state, "attempt", job.attempt+1)
+	}
+}
+
+// Close cancels in-flight webhook deliveries, stops pending retry timers, and waits for workers to exit.
 func (d *PushDispatcher) Close() {
 	if d == nil {
 		return
@@ -321,6 +377,10 @@ func (d *PushDispatcher) Close() {
 		return
 	}
 	d.closed = true
+	for t := range d.timers {
+		t.Stop()
+	}
+	clear(d.timers)
 	d.cancel()
 	d.mu.Unlock()
 	d.wg.Wait()
@@ -336,49 +396,56 @@ func (d *PushDispatcher) worker() {
 		case <-d.ctx.Done():
 			return
 		case job := <-d.queue:
-			d.deliverWithRetry(job)
+			d.processJob(job)
 		}
 	}
 }
 
-func (d *PushDispatcher) deliverWithRetry(job pushJob) {
+func (d *PushDispatcher) processJob(job pushJob) {
 	if err := ValidatePushURL(job.cfg.URL, d.allowInsecureLocal); err != nil {
 		d.logger.Warn("blocked unsafe push notification url",
 			"task_id", job.taskID, "config_id", job.cfg.ID, "err", err)
 		return
 	}
-
-	maxAttempts := len(d.retryBackoffs)
-	if maxAttempts < 1 {
-		maxAttempts = 1
+	statusCode, retryable, err := d.deliverOnce(job)
+	if err == nil {
+		return
 	}
-
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if d.ctx.Err() != nil {
-			return
-		}
-		statusCode, retryable, err := d.deliverOnce(job)
-		if err == nil {
-			return
-		}
-		if !retryable || attempt == maxAttempts-1 {
-			d.logger.Warn("push notification delivery failed",
-				"task_id", job.taskID,
-				"config_id", job.cfg.ID,
-				"state", job.state,
-				"attempt", attempt+1,
-				"status_code", statusCode,
-				"err", err,
-			)
-			return
-		}
-		delay := d.retryBackoffs[attempt]
-		select {
-		case <-d.ctx.Done():
-			return
-		case <-time.After(delay):
-		}
+	if !retryable || job.attempt >= len(d.retryBackoffs) {
+		d.logger.Warn("push notification delivery failed",
+			"task_id", job.taskID,
+			"config_id", job.cfg.ID,
+			"state", job.state,
+			"attempt", job.attempt+1,
+			"status_code", statusCode,
+			"err", err,
+		)
+		return
 	}
+	delay := d.retryBackoffs[job.attempt]
+	nextJob := job
+	nextJob.attempt++
+	d.scheduleRetry(delay, nextJob)
+}
+
+func (d *PushDispatcher) scheduleRetry(delay time.Duration, job pushJob) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		d.mu.Lock()
+		delete(d.timers, timer)
+		closed := d.closed
+		d.mu.Unlock()
+		if !closed {
+			d.enqueueJob(job)
+		}
+	})
+	d.timers[timer] = struct{}{}
+	d.mu.Unlock()
 }
 
 func (d *PushDispatcher) deliverOnce(job pushJob) (statusCode int, retryable bool, err error) {
@@ -404,6 +471,9 @@ func (d *PushDispatcher) deliverOnce(job pushJob) (statusCode int, retryable boo
 
 	resp, err := d.client.Do(req)
 	if err != nil {
+		if errors.Is(err, errPushBlocked) || errors.Is(err, context.Canceled) {
+			return 0, false, err
+		}
 		return 0, true, err
 	}
 	defer resp.Body.Close()
