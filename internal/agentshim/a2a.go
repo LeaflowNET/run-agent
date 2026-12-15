@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -130,9 +129,69 @@ type A2AStreamEvent struct {
 }
 
 type a2aSendConfig struct {
-	AcceptedOutputModes []string `json:"acceptedOutputModes,omitempty"`
-	ReturnImmediately   bool     `json:"returnImmediately,omitempty"`
-	HistoryLength       *int     `json:"historyLength,omitempty"`
+	AcceptedOutputModes        []string                    `json:"acceptedOutputModes,omitempty"`
+	ReturnImmediately          bool                        `json:"returnImmediately,omitempty"`
+	HistoryLength              *int                        `json:"historyLength,omitempty"`
+	TaskPushNotificationConfig *TaskPushNotificationConfig `json:"taskPushNotificationConfig,omitempty"`
+	PushNotificationConfig     *TaskPushNotificationConfig `json:"pushNotificationConfig,omitempty"`
+}
+
+func (c *a2aSendConfig) inlinePushConfig() *TaskPushNotificationConfig {
+	if c == nil {
+		return nil
+	}
+	if c.TaskPushNotificationConfig != nil {
+		return c.TaskPushNotificationConfig
+	}
+	return c.PushNotificationConfig
+}
+
+type a2aPushConfigParams struct {
+	Tenant                 string                      `json:"tenant,omitempty"`
+	TaskID                 string                      `json:"taskId,omitempty"`
+	ID                     string                      `json:"id,omitempty"`
+	PushNotificationConfig *TaskPushNotificationConfig `json:"pushNotificationConfig,omitempty"`
+	ConfigID               string                      `json:"pushNotificationConfigId,omitempty"`
+	URL                    string                      `json:"url,omitempty"`
+	Token                  string                      `json:"token,omitempty"`
+	Authentication         *A2APushAuthInfo            `json:"authentication,omitempty"`
+	PageSize               int                         `json:"pageSize,omitempty"`
+	PageToken              string                      `json:"pageToken,omitempty"`
+}
+
+type a2aListPushConfigsResponse struct {
+	Configs       []*TaskPushNotificationConfig `json:"configs"`
+	NextPageToken string                        `json:"nextPageToken,omitempty"`
+}
+
+type a2aRequestError struct {
+	httpStatus int
+	rpcCode    int
+	grpcStatus string
+	reason     string
+	message    string
+}
+
+func (e *a2aRequestError) Error() string {
+	return e.message
+}
+
+func writeA2AErrorRPC(w http.ResponseWriter, id any, err error) {
+	var reqErr *a2aRequestError
+	if errors.As(err, &reqErr) {
+		writeRPCErrorWithReason(w, id, reqErr.rpcCode, reqErr.reason, reqErr.message)
+		return
+	}
+	writeRPCError(w, id, -32000, err.Error())
+}
+
+func writeA2AErrorREST(w http.ResponseWriter, err error) {
+	var reqErr *a2aRequestError
+	if errors.As(err, &reqErr) {
+		writeA2ARESTErrorWithReason(w, reqErr.httpStatus, reqErr.grpcStatus, reqErr.reason, reqErr.message)
+		return
+	}
+	writeA2ARESTError(w, http.StatusBadGateway, "INTERNAL", err.Error())
 }
 
 type a2aSendParams struct {
@@ -492,7 +551,7 @@ func buildAgentCard(cfg agentspec.ShimConfig, r *http.Request, extended bool) ma
 		},
 		"capabilities": map[string]any{
 			"streaming":         true,
-			"pushNotifications": false,
+			"pushNotifications": true,
 			"extendedAgentCard": true,
 		},
 		"defaultInputModes":    []string{"text/plain", "application/json"},
@@ -554,7 +613,7 @@ func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
 		}
 		task, err := s.dispatchA2ASend(r.Context(), st.cfg, params)
 		if err != nil {
-			writeRPCError(w, req.ID, -32000, err.Error())
+			writeA2AErrorRPC(w, req.ID, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, jsonRPCResponse{
@@ -571,7 +630,7 @@ func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
 		}
 		task, err := s.dispatchA2ASend(r.Context(), st.cfg, params)
 		if err != nil {
-			writeRPCError(w, req.ID, -32000, err.Error())
+			writeA2AErrorRPC(w, req.ID, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, jsonRPCResponse{
@@ -683,9 +742,87 @@ func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
 		}
 		s.executeA2ASubscribeTask(w, r, strings.TrimSpace(params.ID), true, req.ID)
 
-	case "CreateTaskPushNotificationConfig", "GetTaskPushNotificationConfig", "ListTaskPushNotificationConfigs", "DeleteTaskPushNotificationConfig",
-		"tasks/pushNotificationConfig/set", "tasks/pushNotificationConfig/get", "tasks/pushNotificationConfig/list", "tasks/pushNotificationConfig/delete":
-		writeRPCErrorWithReason(w, req.ID, -32003, "PUSH_NOTIFICATION_NOT_SUPPORTED", "push notifications are not supported by this agent")
+	case "CreateTaskPushNotificationConfig", "tasks/pushNotificationConfig/set":
+		var params a2aPushConfigParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: "+err.Error())
+			return
+		}
+		saved, err := s.createA2APushConfig(params.TaskID, params)
+		if err != nil {
+			writeA2AErrorRPC(w, req.ID, err)
+			return
+		}
+		var result any = saved
+		if req.Method == "tasks/pushNotificationConfig/set" {
+			result = map[string]any{
+				"taskId":                 saved.TaskID,
+				"pushNotificationConfig": saved,
+			}
+		}
+		writeJSON(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+
+	case "GetTaskPushNotificationConfig", "tasks/pushNotificationConfig/get":
+		var params a2aPushConfigParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: "+err.Error())
+			return
+		}
+		taskID, configID := resolvePushConfigLookup(params)
+		cfg, err := s.getA2APushConfig(taskID, configID, req.Method == "tasks/pushNotificationConfig/get")
+		if err != nil {
+			writeA2AErrorRPC(w, req.ID, err)
+			return
+		}
+		var result any = cfg
+		if req.Method == "tasks/pushNotificationConfig/get" {
+			result = map[string]any{
+				"taskId":                 cfg.TaskID,
+				"pushNotificationConfig": cfg,
+			}
+		}
+		writeJSON(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+
+	case "ListTaskPushNotificationConfigs", "tasks/pushNotificationConfig/list":
+		var params a2aPushConfigParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: "+err.Error())
+			return
+		}
+		taskID := strings.TrimSpace(params.TaskID)
+		if taskID == "" {
+			taskID = strings.TrimSpace(params.ID)
+		}
+		resp, err := s.listA2APushConfigs(taskID, params.PageSize, params.PageToken)
+		if err != nil {
+			writeA2AErrorRPC(w, req.ID, err)
+			return
+		}
+		var result any = resp
+		if req.Method == "tasks/pushNotificationConfig/list" {
+			legacy := make([]map[string]any, 0, len(resp.Configs))
+			for _, c := range resp.Configs {
+				legacy = append(legacy, map[string]any{
+					"taskId":                 c.TaskID,
+					"pushNotificationConfig": c,
+				})
+			}
+			result = legacy
+		}
+		writeJSON(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+
+	case "DeleteTaskPushNotificationConfig", "tasks/pushNotificationConfig/delete":
+		var params a2aPushConfigParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeRPCErrorWithReason(w, req.ID, -32602, "INVALID_PARAMS", "Invalid params: "+err.Error())
+			return
+		}
+		taskID, configID := resolvePushConfigLookup(params)
+		if err := s.deleteA2APushConfig(taskID, configID); err != nil {
+			writeA2AErrorRPC(w, req.ID, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 
 	case "GetExtendedAgentCard", "agent/getAuthenticatedExtendedCard":
 		writeJSON(w, http.StatusOK, jsonRPCResponse{
@@ -748,17 +885,325 @@ func writeA2ARESTErrorWithReason(w http.ResponseWriter, httpStatus int, grpcStat
 	writeJSON(w, httpStatus, map[string]any{"error": errObj})
 }
 
-func (s *Server) handleA2ARESTPushConfigUnsupported(w http.ResponseWriter, r *http.Request) {
+func resolvePushConfigLookup(params a2aPushConfigParams) (taskID, configID string) {
+	taskID = strings.TrimSpace(params.TaskID)
+	configID = strings.TrimSpace(params.ID)
+	if taskID == "" && configID != "" {
+		// Legacy v0.3 shape: {"id": "<taskId>", "pushNotificationConfigId": "<configId>"}
+		taskID = configID
+		configID = strings.TrimSpace(params.ConfigID)
+	} else if configID == "" {
+		configID = strings.TrimSpace(params.ConfigID)
+	}
+	return taskID, configID
+}
+
+func (s *Server) createA2APushConfig(taskID string, params a2aPushConfigParams) (*TaskPushNotificationConfig, error) {
+	resolvedTaskID := strings.TrimSpace(taskID)
+	if resolvedTaskID == "" {
+		resolvedTaskID = strings.TrimSpace(params.TaskID)
+	}
+	if resolvedTaskID == "" {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "taskId is required",
+		}
+	}
+	cfg := &TaskPushNotificationConfig{
+		ID:             strings.TrimSpace(params.ID),
+		TaskID:         resolvedTaskID,
+		URL:            strings.TrimSpace(params.URL),
+		Token:          strings.TrimSpace(params.Token),
+		Authentication: params.Authentication,
+	}
+	if params.PushNotificationConfig != nil {
+		if cfg.ID == "" {
+			cfg.ID = strings.TrimSpace(params.PushNotificationConfig.ID)
+		}
+		if cfg.URL == "" {
+			cfg.URL = strings.TrimSpace(params.PushNotificationConfig.URL)
+		}
+		if cfg.Token == "" {
+			cfg.Token = strings.TrimSpace(params.PushNotificationConfig.Token)
+		}
+		if cfg.Authentication == nil {
+			cfg.Authentication = params.PushNotificationConfig.Authentication
+		}
+	}
+	if err := ValidatePushURL(cfg.URL, s.push.AllowInsecureLocal()); err != nil {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	}
+	saved, err := s.state.PutPushConfig(cfg)
+	if err != nil {
+		if errors.Is(err, errTaskNotFound) {
+			return nil, &a2aRequestError{
+				httpStatus: http.StatusNotFound,
+				rpcCode:    -32001,
+				grpcStatus: "NOT_FOUND",
+				reason:     "TASK_NOT_FOUND",
+				message:    "Task not found",
+			}
+		}
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	}
+	return saved, nil
+}
+
+func (s *Server) getA2APushConfig(taskID, configID string, allowFirstLegacy bool) (*TaskPushNotificationConfig, error) {
+	taskID = strings.TrimSpace(taskID)
+	configID = strings.TrimSpace(configID)
+	if taskID == "" {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "taskId is required",
+		}
+	}
+	if configID == "" && allowFirstLegacy {
+		list, _, taskExists := s.state.ListPushConfigs(taskID, 1, 0)
+		if !taskExists {
+			return nil, &a2aRequestError{
+				httpStatus: http.StatusNotFound,
+				rpcCode:    -32001,
+				grpcStatus: "NOT_FOUND",
+				reason:     "TASK_NOT_FOUND",
+				message:    "Task not found",
+			}
+		}
+		if len(list) == 0 {
+			return nil, &a2aRequestError{
+				httpStatus: http.StatusNotFound,
+				rpcCode:    -32001,
+				grpcStatus: "NOT_FOUND",
+				reason:     "NOT_FOUND",
+				message:    "push notification config not found",
+			}
+		}
+		return list[0], nil
+	}
+	if configID == "" {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "push notification config id is required",
+		}
+	}
+	cfg, taskExists, cfgExists := s.state.GetPushConfig(taskID, configID)
+	if !taskExists {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusNotFound,
+			rpcCode:    -32001,
+			grpcStatus: "NOT_FOUND",
+			reason:     "TASK_NOT_FOUND",
+			message:    "Task not found",
+		}
+	}
+	if !cfgExists {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusNotFound,
+			rpcCode:    -32001,
+			grpcStatus: "NOT_FOUND",
+			reason:     "NOT_FOUND",
+			message:    "push notification config not found",
+		}
+	}
+	return cfg, nil
+}
+
+func (s *Server) listA2APushConfigs(taskID string, pageSize int, pageToken string) (*a2aListPushConfigsResponse, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "taskId is required",
+		}
+	}
+	offset := 0
+	if strings.TrimSpace(pageToken) != "" {
+		parsed, err := strconv.Atoi(strings.TrimSpace(pageToken))
+		if err != nil || parsed < 0 {
+			return nil, &a2aRequestError{
+				httpStatus: http.StatusBadRequest,
+				rpcCode:    -32602,
+				grpcStatus: "INVALID_ARGUMENT",
+				reason:     "INVALID_PARAMS",
+				message:    "invalid pageToken",
+			}
+		}
+		offset = parsed
+	}
+	configs, total, taskExists := s.state.ListPushConfigs(taskID, pageSize, offset)
+	if !taskExists {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusNotFound,
+			rpcCode:    -32001,
+			grpcStatus: "NOT_FOUND",
+			reason:     "TASK_NOT_FOUND",
+			message:    "Task not found",
+		}
+	}
+	nextToken := ""
+	if offset+len(configs) < total {
+		nextToken = strconv.Itoa(offset + len(configs))
+	}
+	return &a2aListPushConfigsResponse{
+		Configs:       configs,
+		NextPageToken: nextToken,
+	}, nil
+}
+
+func (s *Server) deleteA2APushConfig(taskID, configID string) error {
+	taskID = strings.TrimSpace(taskID)
+	configID = strings.TrimSpace(configID)
+	if taskID == "" || configID == "" {
+		return &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "taskId and config id are required",
+		}
+	}
+	taskExists, deleted := s.state.DeletePushConfig(taskID, configID)
+	if !taskExists {
+		return &a2aRequestError{
+			httpStatus: http.StatusNotFound,
+			rpcCode:    -32001,
+			grpcStatus: "NOT_FOUND",
+			reason:     "TASK_NOT_FOUND",
+			message:    "Task not found",
+		}
+	}
+	if !deleted {
+		return &a2aRequestError{
+			httpStatus: http.StatusNotFound,
+			rpcCode:    -32001,
+			grpcStatus: "NOT_FOUND",
+			reason:     "NOT_FOUND",
+			message:    "push notification config not found",
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleA2ARESTCreatePushConfig(w http.ResponseWriter, r *http.Request) {
 	st := s.config.State()
 	if st == nil || !st.cfg.A2AEnabled {
-		writeA2ARESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "UNSUPPORTED_OPERATION", "A2A protocol is disabled for this agent")
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
 		return
 	}
 	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
 		s.writeAuthError(w, r, status, msg)
 		return
 	}
-	writeA2ARESTErrorWithReason(w, http.StatusBadRequest, "FAILED_PRECONDITION", "PUSH_NOTIFICATION_NOT_SUPPORTED", "push notifications are not supported by this agent")
+	if !checkRESTA2AVersion(w, r) {
+		return
+	}
+	var params a2aPushConfigParams
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&params); err != nil {
+		writeA2ARESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid request body: "+err.Error())
+		return
+	}
+	saved, err := s.createA2APushConfig(r.PathValue("task_id"), params)
+	if err != nil {
+		writeA2AErrorREST(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleA2ARESTGetPushConfig(w http.ResponseWriter, r *http.Request) {
+	st := s.config.State()
+	if st == nil || !st.cfg.A2AEnabled {
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
+		return
+	}
+	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
+		s.writeAuthError(w, r, status, msg)
+		return
+	}
+	if !checkRESTA2AVersion(w, r) {
+		return
+	}
+	cfg, err := s.getA2APushConfig(r.PathValue("task_id"), r.PathValue("config_id"), false)
+	if err != nil {
+		writeA2AErrorREST(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handleA2ARESTListPushConfigs(w http.ResponseWriter, r *http.Request) {
+	st := s.config.State()
+	if st == nil || !st.cfg.A2AEnabled {
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
+		return
+	}
+	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
+		s.writeAuthError(w, r, status, msg)
+		return
+	}
+	if !checkRESTA2AVersion(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	pageSize := 0
+	if raw := strings.TrimSpace(q.Get("pageSize")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeA2ARESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid pageSize")
+			return
+		}
+		pageSize = n
+	}
+	resp, err := s.listA2APushConfigs(r.PathValue("task_id"), pageSize, q.Get("pageToken"))
+	if err != nil {
+		writeA2AErrorREST(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleA2ARESTDeletePushConfig(w http.ResponseWriter, r *http.Request) {
+	st := s.config.State()
+	if st == nil || !st.cfg.A2AEnabled {
+		writeA2ARESTError(w, http.StatusNotFound, "NOT_FOUND", "A2A protocol is disabled for this agent")
+		return
+	}
+	if _, status, msg := s.authenticate(r, agenttoken.ScopeA2AInvoke); status != 0 {
+		s.writeAuthError(w, r, status, msg)
+		return
+	}
+	if !checkRESTA2AVersion(w, r) {
+		return
+	}
+	if err := s.deleteA2APushConfig(r.PathValue("task_id"), r.PathValue("config_id")); err != nil {
+		writeA2AErrorREST(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +1238,7 @@ func (s *Server) handleA2ARESTSend(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.dispatchA2ASend(r.Context(), st.cfg, params)
 	if err != nil {
-		writeA2ARESTError(w, http.StatusBadGateway, "INTERNAL", err.Error())
+		writeA2AErrorREST(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, A2AStreamEvent{Task: task})
@@ -1065,6 +1510,85 @@ func prepareInboundPrompt(cfg agentspec.ShimConfig, sessionDir string, msg A2AMe
 	return promptText, files, nil
 }
 
+func hasInboundPromptContent(msg A2AMessage) bool {
+	for _, p := range msg.Parts {
+		if strings.TrimSpace(p.TextValue()) != "" ||
+			p.Data != nil ||
+			strings.TrimSpace(p.Raw) != "" ||
+			strings.TrimSpace(p.URL) != "" ||
+			(p.File != nil && (strings.TrimSpace(p.File.Bytes) != "" || strings.TrimSpace(p.File.URI) != "")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) validateInlinePushConfig(cfg *a2aSendConfig) (*TaskPushNotificationConfig, error) {
+	inline := cfg.inlinePushConfig()
+	if inline == nil {
+		return nil, nil
+	}
+	if err := ValidatePushURL(inline.URL, s.push.AllowInsecureLocal()); err != nil {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	}
+	return clonePushConfig(inline), nil
+}
+
+func (s *Server) attachInlinePushConfig(taskID string, inline *TaskPushNotificationConfig) error {
+	if inline == nil {
+		return nil
+	}
+	cp := clonePushConfig(inline)
+	cp.TaskID = taskID
+	if _, err := s.state.PutPushConfig(cp); err != nil {
+		return &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	}
+	return nil
+}
+
+func mapResumeError(err error) error {
+	switch {
+	case errors.Is(err, errInvalidApprovalReply), errors.Is(err, errTaskContextMismatch):
+		return &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	case errors.Is(err, errTaskAlreadyRunning):
+		return &a2aRequestError{
+			httpStatus: http.StatusConflict,
+			rpcCode:    -32602,
+			grpcStatus: "ALREADY_EXISTS",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	case errors.Is(err, errTaskNotResumable):
+		return &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "FAILED_PRECONDITION",
+			reason:     "INVALID_PARAMS",
+			message:    err.Error(),
+		}
+	default:
+		return err
+	}
+}
+
 func (s *Server) initTask(cfg agentspec.ShimConfig, params a2aSendParams, initialState string) (*A2ATask, A2AMessage, error) {
 	msg := params.Message
 	if strings.TrimSpace(msg.MessageID) == "" {
@@ -1101,111 +1625,167 @@ func (s *Server) initTask(cfg agentspec.ShimConfig, params a2aSendParams, initia
 		},
 	}
 	if existing, inserted := s.state.CreateTaskIfAbsent(task); !inserted {
-		return nil, A2AMessage{}, fmt.Errorf("task id %q already exists (context=%s)", taskID, existing.ContextID)
+		return nil, A2AMessage{}, &a2aRequestError{
+			httpStatus: http.StatusConflict,
+			rpcCode:    -32602,
+			grpcStatus: "ALREADY_EXISTS",
+			reason:     "INVALID_PARAMS",
+			message:    fmt.Sprintf("task id %q already exists (context=%s)", taskID, existing.ContextID),
+		}
 	}
 	return task, msg, nil
 }
 
-func (s *Server) dispatchA2ASend(ctx context.Context, cfg agentspec.ShimConfig, params a2aSendParams) (*A2ATask, error) {
-	if params.Configuration != nil && params.Configuration.ReturnImmediately {
-		task, msg, err := s.initTask(cfg, params, A2AStateSubmitted)
-		if err != nil {
-			return nil, err
+func (s *Server) lookupResumableRunner(taskID string) (*taskRunner, bool, error) {
+	existing, exists := s.state.GetTask(taskID)
+	if !exists {
+		return nil, false, nil
+	}
+	state := normalizeV1TaskState(existing.Status.State)
+	if state != A2AStateInputRequired {
+		if isTerminalTaskState(state) {
+			return nil, true, &a2aRequestError{
+				httpStatus: http.StatusBadRequest,
+				rpcCode:    -32602,
+				grpcStatus: "FAILED_PRECONDITION",
+				reason:     "INVALID_PARAMS",
+				message:    fmt.Sprintf("task id %q is already in terminal state %s", taskID, state),
+			}
 		}
+		return nil, true, &a2aRequestError{
+			httpStatus: http.StatusConflict,
+			rpcCode:    -32602,
+			grpcStatus: "ALREADY_EXISTS",
+			reason:     "INVALID_PARAMS",
+			message:    fmt.Sprintf("task id %q already exists and is %s (context=%s)", taskID, state, existing.ContextID),
+		}
+	}
+	runner := s.runtime.GetRunner(taskID)
+	if runner == nil {
+		return nil, true, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "FAILED_PRECONDITION",
+			reason:     "INVALID_PARAMS",
+			message:    fmt.Sprintf("task id %q is no longer active; start a new task in context %q", taskID, existing.ContextID),
+		}
+	}
+	return runner, true, nil
+}
+
+func (s *Server) dispatchA2ASend(ctx context.Context, cfg agentspec.ShimConfig, params a2aSendParams) (*A2ATask, error) {
+	inlinePush, err := s.validateInlinePushConfig(params.Configuration)
+	if err != nil {
+		return nil, err
+	}
+
+	// Same-taskId resume path when a task is paused in TASK_STATE_INPUT_REQUIRED.
+	if reqTaskID := strings.TrimSpace(params.Message.TaskID); reqTaskID != "" {
+		runner, exists, lookupErr := s.lookupResumableRunner(reqTaskID)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if exists {
+			if err := s.attachInlinePushConfig(reqTaskID, inlinePush); err != nil {
+				return nil, err
+			}
+			if _, err := runner.Resume(ctx, params.Message, false); err != nil {
+				return nil, mapResumeError(err)
+			}
+			if params.Configuration != nil && params.Configuration.ReturnImmediately {
+				snap, ok := s.state.GetTask(reqTaskID)
+				if !ok {
+					return nil, errTaskNotFound
+				}
+				normalizeTaskV1InPlace(snap)
+				applyHistoryLength(snap, params.Configuration.HistoryLength)
+				return snap, nil
+			}
+			result, waitErr := runner.WaitUntilYieldOrDone(ctx)
+			if waitErr != nil {
+				if !runner.detached && !runner.isPausedOrFinished() {
+					runner.Cancel(context.Background(), "request canceled by caller")
+				}
+				return nil, waitErr
+			}
+			if params.Configuration != nil {
+				applyHistoryLength(result, params.Configuration.HistoryLength)
+			}
+			return result, nil
+		}
+	}
+
+	if !hasInboundPromptContent(params.Message) {
+		return nil, &a2aRequestError{
+			httpStatus: http.StatusBadRequest,
+			rpcCode:    -32602,
+			grpcStatus: "INVALID_ARGUMENT",
+			reason:     "INVALID_PARAMS",
+			message:    "message contains no text, data, or file parts",
+		}
+	}
+
+	returnImmediately := params.Configuration != nil && params.Configuration.ReturnImmediately
+	task, msg, err := s.initTask(cfg, params, A2AStateSubmitted)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachInlinePushConfig(task.ID, inlinePush); err != nil {
+		return nil, err
+	}
+
+	runner := s.runtime.CreateRunner(cfg, task, msg, returnImmediately)
+	if returnImmediately {
 		snapshot := cloneA2ATask(task)
+		normalizeTaskV1InPlace(snapshot)
 		if params.Configuration != nil {
 			applyHistoryLength(snapshot, params.Configuration.HistoryLength)
 		}
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			defer cancel()
-			_, _ = s.runInitializedTask(bgCtx, cfg, task, msg)
-		}()
+		runner.Start()
 		return snapshot, nil
 	}
 
-	task, err := s.executeA2ASend(ctx, cfg, params)
-	if err != nil {
-		return nil, err
+	runner.Start()
+	result, waitErr := runner.WaitUntilYieldOrDone(ctx)
+	if waitErr != nil {
+		if !runner.isPausedOrFinished() {
+			runner.Cancel(context.Background(), "request canceled by caller")
+		}
+		return nil, waitErr
 	}
 	if params.Configuration != nil {
-		applyHistoryLength(task, params.Configuration.HistoryLength)
+		applyHistoryLength(result, params.Configuration.HistoryLength)
 	}
-	return task, nil
+	return result, nil
 }
 
-func (s *Server) executeA2ASend(ctx context.Context, cfg agentspec.ShimConfig, params a2aSendParams) (*A2ATask, error) {
-	task, msg, err := s.initTask(cfg, params, A2AStateWorking)
-	if err != nil {
-		return nil, err
-	}
-	return s.runInitializedTask(ctx, cfg, task, msg)
-}
-
-func (s *Server) runInitializedTask(ctx context.Context, cfg agentspec.ShimConfig, task *A2ATask, msg A2AMessage) (*A2ATask, error) {
-	unlock, lockErr := s.lockContext(ctx, task.ContextID)
-	if lockErr != nil {
-		s.finalizeTask(task, A2AStateCanceled, "", "request canceled while waiting for context lock")
-		return nil, lockErr
-	}
-	defer unlock()
-
-	task.Status = A2ATaskStatus{
-		State:     A2AStateWorking,
-		Timestamp: formatA2ATimestamp(s.now()),
-	}
-	s.state.PutTask(task)
-
-	binding, err := s.ensureContextSession(ctx, cfg, task.ContextID)
-	if err != nil {
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		return nil, err
-	}
-	task.Metadata["session_id"] = binding.SessionID
-	task.Metadata["workspace_dir"] = binding.Directory
-
-	promptText, files, err := prepareInboundPrompt(cfg, binding.Directory, msg)
-	if err != nil {
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		return nil, err
-	}
-	s.state.PutTask(task)
-
-	if err := s.opencode.SendPrompt(ctx, binding.SessionID, promptText, files); err != nil {
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		return task, nil
-	}
-	if err := s.opencode.WaitSession(ctx, binding.SessionID); err != nil {
-		if ctx.Err() != nil {
-			intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = s.opencode.InterruptSession(intCtx, binding.SessionID)
-			cancel()
-			s.finalizeTask(task, A2AStateCanceled, "", "request canceled by caller")
-			return task, nil
+func (s *Server) writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev A2AStreamEvent, wrapJSONRPC, legacyV0 bool, rpcID any) {
+	if legacyV0 && ev.StatusUpdate != nil {
+		v1State := normalizeV1TaskState(ev.StatusUpdate.Status.State)
+		stCopy := cloneA2ATaskStatus(ev.StatusUpdate.Status)
+		stCopy.State = toLegacyTaskState(v1State)
+		if stCopy.Message != nil {
+			stCopy.Message.Role = toLegacyRole(stCopy.Message.Role)
 		}
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		return task, nil
+		su := *ev.StatusUpdate
+		su.Status = stCopy
+		su.Final = boolPtr(isTerminalTaskState(v1State) || v1State == A2AStateInputRequired)
+		ev.StatusUpdate = &su
 	}
-
-	msgs, err := s.opencode.ListMessages(ctx, binding.SessionID, 25)
-	if err != nil {
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		return task, nil
-	}
-	replyText, errMsg, outcome := extractLatestTurnReply(msgs)
-	state := A2AStateCompleted
-	switch outcome {
-	case "failed":
-		state = A2AStateFailed
-	case "interrupted":
-		state = A2AStateCanceled
-	default:
-		if errMsg != "" && replyText == "" {
-			state = A2AStateFailed
+	var payload any = ev
+	if wrapJSONRPC {
+		payload = jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      rpcID,
+			Result:  ev,
 		}
 	}
-	s.finalizeTask(task, state, replyText, errMsg)
-	return task, nil
+	raw, mErr := json.Marshal(payload)
+	if mErr != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+	flusher.Flush()
 }
 
 func (s *Server) executeA2AStream(
@@ -1223,52 +1803,71 @@ func (s *Server) executeA2AStream(
 		return
 	}
 
-	task, msg, err := s.initTask(cfg, params, A2AStateSubmitted)
-	if err != nil {
+	writePreStreamErr := func(err error) {
 		if wrapJSONRPC {
-			writeRPCErrorWithReason(w, rpcID, -32602, "INVALID_PARAMS", err.Error())
+			writeA2AErrorRPC(w, rpcID, err)
 		} else {
-			writeA2ARESTErrorWithReason(w, http.StatusConflict, "ALREADY_EXISTS", "INVALID_PARAMS", err.Error())
+			writeA2AErrorREST(w, err)
 		}
-		return
 	}
-	unlock, lockErr := s.lockContext(r.Context(), task.ContextID)
-	if lockErr != nil {
-		s.finalizeTask(task, A2AStateCanceled, "", "request canceled while waiting for context lock")
-		if wrapJSONRPC {
-			writeRPCError(w, rpcID, -32000, lockErr.Error())
-		} else {
-			writeA2ARESTError(w, http.StatusRequestTimeout, "DEADLINE_EXCEEDED", lockErr.Error())
-		}
-		return
-	}
-	defer unlock()
 
-	binding, err := s.ensureContextSession(r.Context(), cfg, task.ContextID)
+	inlinePush, err := s.validateInlinePushConfig(params.Configuration)
 	if err != nil {
-		if wrapJSONRPC {
-			writeRPCError(w, rpcID, -32000, err.Error())
-		} else {
-			writeA2ARESTError(w, http.StatusBadGateway, "INTERNAL", err.Error())
-		}
+		writePreStreamErr(err)
 		return
 	}
-	task.Metadata["session_id"] = binding.SessionID
-	task.Metadata["workspace_dir"] = binding.Directory
 
-	promptText, files, err := prepareInboundPrompt(cfg, binding.Directory, msg)
-	if err != nil {
-		if wrapJSONRPC {
-			writeRPCError(w, rpcID, -32602, err.Error())
-		} else {
-			writeA2ARESTError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+	var runner *taskRunner
+	var sub *taskSubscription
+	resumed := false
+
+	// Check if this streaming message resumes a paused TASK_STATE_INPUT_REQUIRED task.
+	if reqTaskID := strings.TrimSpace(params.Message.TaskID); reqTaskID != "" {
+		existingRunner, exists, lookupErr := s.lookupResumableRunner(reqTaskID)
+		if lookupErr != nil {
+			writePreStreamErr(lookupErr)
+			return
 		}
-		return
+		if exists {
+			if err := s.attachInlinePushConfig(reqTaskID, inlinePush); err != nil {
+				writePreStreamErr(err)
+				return
+			}
+			sub, err = existingRunner.Resume(r.Context(), params.Message, true)
+			if err != nil {
+				writePreStreamErr(mapResumeError(err))
+				return
+			}
+			runner = existingRunner
+			resumed = true
+		}
 	}
-	s.state.PutTask(task)
 
-	// Subscribe to OpenCode /api/event BEFORE sending the prompt so early deltas are never missed.
-	evStream, subErr := s.opencode.SubscribeEvents(r.Context())
+	if !resumed {
+		if !hasInboundPromptContent(params.Message) {
+			writePreStreamErr(&a2aRequestError{
+				httpStatus: http.StatusBadRequest,
+				rpcCode:    -32602,
+				grpcStatus: "INVALID_ARGUMENT",
+				reason:     "INVALID_PARAMS",
+				message:    "message contains no text, data, or file parts",
+			})
+			return
+		}
+		task, msg, initErr := s.initTask(cfg, params, A2AStateSubmitted)
+		if initErr != nil {
+			writePreStreamErr(initErr)
+			return
+		}
+		if err := s.attachInlinePushConfig(task.ID, inlinePush); err != nil {
+			writePreStreamErr(err)
+			return
+		}
+		runner = s.runtime.CreateRunner(cfg, task, msg, false)
+		sub = runner.Subscribe(true)
+		runner.Start()
+	}
+	defer sub.unsub()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1276,254 +1875,36 @@ func (s *Server) executeA2AStream(
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	emit := func(ev A2AStreamEvent) {
-		if legacyV0 && ev.StatusUpdate != nil {
-			stCopy := ev.StatusUpdate.Status
-			stCopy.State = toLegacyTaskState(stCopy.State)
-			if stCopy.Message != nil {
-				mCopy := *stCopy.Message
-				mCopy.Role = toLegacyRole(mCopy.Role)
-				stCopy.Message = &mCopy
-			}
-			su := *ev.StatusUpdate
-			su.Status = stCopy
-			ev.StatusUpdate = &su
-		}
-		var payload any = ev
-		if wrapJSONRPC {
-			payload = jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      rpcID,
-				Result:  ev,
-			}
-		}
-		raw, mErr := json.Marshal(payload)
-		if mErr != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-		flusher.Flush()
-	}
-
-	emitStatus := func(status A2ATaskStatus, final bool) {
-		su := &A2AStatusUpdateEvent{
-			TaskID:    task.ID,
-			ContextID: task.ContextID,
-			Status:    status,
-		}
-		if legacyV0 {
-			su.Final = boolPtr(final)
-		}
-		emit(A2AStreamEvent{StatusUpdate: su})
-	}
-
-	// Per A2A v1.0 spec, emit the initial submitted Task first so streaming clients
-	// immediately receive taskId, contextId, and initial history, then emit working statusUpdate.
 	if !legacyV0 {
-		emit(A2AStreamEvent{Task: cloneA2ATask(task)})
-	}
-	task.Status = A2ATaskStatus{
-		State:     A2AStateWorking,
-		Timestamp: formatA2ATimestamp(s.now()),
-	}
-	s.state.PutTask(task)
-	emitStatus(task.Status, false)
-
-	artifactID := "art_" + uuid.Must(uuid.NewV7()).String()
-
-	if subErr != nil {
-		// Graceful fallback when /api/event is unavailable: send + wait + emit single artifact.
-		if err := s.opencode.SendPrompt(r.Context(), binding.SessionID, promptText, files); err != nil {
-			s.finalizeTask(task, A2AStateFailed, "", err.Error())
-			emitStatus(task.Status, true)
-			return
+		initial := cloneA2ATask(sub.initialTask)
+		if params.Configuration != nil {
+			applyHistoryLength(initial, params.Configuration.HistoryLength)
 		}
-		if err := s.opencode.WaitSession(r.Context(), binding.SessionID); err != nil {
-			s.finalizeTask(task, A2AStateFailed, "", err.Error())
-			emitStatus(task.Status, true)
-			return
-		}
-		msgs, _ := s.opencode.ListMessages(r.Context(), binding.SessionID, 25)
-		replyText, errMsg, outcome := extractLatestTurnReply(msgs)
-		if replyText != "" {
-			emit(A2AStreamEvent{
-				ArtifactUpdate: &A2AArtifactUpdateEvent{
-					TaskID:    task.ID,
-					ContextID: task.ContextID,
-					Artifact: A2AArtifact{
-						ArtifactID: artifactID,
-						Name:       "response",
-						Parts:      []A2APart{newTextPart(replyText)},
-					},
-					Append:    false,
-					LastChunk: true,
-				},
-			})
-		}
-		finalState := A2AStateCompleted
-		if outcome == "failed" || (errMsg != "" && replyText == "") {
-			finalState = A2AStateFailed
-		} else if outcome == "interrupted" {
-			finalState = A2AStateCanceled
-		}
-		s.finalizeTask(task, finalState, replyText, errMsg)
-		emitStatus(task.Status, true)
-		return
+		s.writeSSEEvent(w, flusher, A2AStreamEvent{Task: initial}, wrapJSONRPC, false, rpcID)
+	} else if resumed {
+		s.writeSSEEvent(w, flusher, A2AStreamEvent{
+			StatusUpdate: &A2AStatusUpdateEvent{
+				TaskID:    sub.initialTask.ID,
+				ContextID: sub.initialTask.ContextID,
+				Status:    sub.initialTask.Status,
+			},
+		}, wrapJSONRPC, true, rpcID)
 	}
-	defer evStream.Close()
-
-	// Fire prompt right after event stream is attached.
-	if err := s.opencode.SendPrompt(r.Context(), binding.SessionID, promptText, files); err != nil {
-		s.finalizeTask(task, A2AStateFailed, "", err.Error())
-		emitStatus(task.Status, true)
-		return
-	}
-
-	var acc strings.Builder
-	emittedAny := false
-	finalState := A2AStateFailed
-	finalErr := "event stream terminated before execution completed"
-	sawTerminal := false
 
 	for {
-		ev, err := evStream.Next()
-		if err != nil {
-			if r.Context().Err() != nil {
-				finalState = A2AStateCanceled
-				finalErr = "client disconnected"
-				_, _ = s.opencode.InterruptSession(context.Background(), binding.SessionID)
-			} else if err != io.EOF {
-				finalState = A2AStateFailed
-				finalErr = err.Error()
+		select {
+		case <-r.Context().Done():
+			if !runner.detached && !runner.isPausedOrFinished() {
+				runner.Cancel(context.Background(), "client disconnected")
 			}
-			break
-		}
-		if ev == nil || ev.Type == "server.connected" {
-			continue
-		}
-		var body struct {
-			SessionID string          `json:"sessionID"`
-			Delta     string          `json:"delta"`
-			Text      string          `json:"text"`
-			Error     *OCSessionError `json:"error"`
-		}
-		if json.Unmarshal(ev.Data, &body) != nil {
-			continue
-		}
-		// Require strict sessionID match so empty/other session events never cross-talk.
-		if body.SessionID != binding.SessionID {
-			continue
-		}
-
-		switch ev.Type {
-		case "session.text.delta":
-			if body.Delta != "" {
-				acc.WriteString(body.Delta)
-				emit(A2AStreamEvent{
-					ArtifactUpdate: &A2AArtifactUpdateEvent{
-						TaskID:    task.ID,
-						ContextID: task.ContextID,
-						Artifact: A2AArtifact{
-							ArtifactID: artifactID,
-							Name:       "response",
-							Parts:      []A2APart{newTextPart(body.Delta)},
-						},
-						Append:    emittedAny,
-						LastChunk: false,
-					},
-				})
-				emittedAny = true
+			return
+		case ev, open := <-sub.ch:
+			if !open {
+				return
 			}
-		case "session.text.ended":
-			if !emittedAny && body.Text != "" {
-				acc.WriteString(body.Text)
-				emit(A2AStreamEvent{
-					ArtifactUpdate: &A2AArtifactUpdateEvent{
-						TaskID:    task.ID,
-						ContextID: task.ContextID,
-						Artifact: A2AArtifact{
-							ArtifactID: artifactID,
-							Name:       "response",
-							Parts:      []A2APart{newTextPart(body.Text)},
-						},
-						Append:    false,
-						LastChunk: false,
-					},
-				})
-				emittedAny = true
-			}
-		case "session.step.failed":
-			if body.Error != nil {
-				finalErr = body.Error.String()
-			}
-		case "session.execution.succeeded":
-			finalState = A2AStateCompleted
-			finalErr = ""
-			sawTerminal = true
-			goto finished
-		case "session.execution.failed":
-			finalState = A2AStateFailed
-			if body.Error != nil {
-				finalErr = body.Error.String()
-			}
-			sawTerminal = true
-			goto finished
-		case "session.execution.interrupted":
-			finalState = A2AStateCanceled
-			finalErr = ""
-			sawTerminal = true
-			goto finished
+			s.writeSSEEvent(w, flusher, ev, wrapJSONRPC, legacyV0, rpcID)
 		}
 	}
-
-finished:
-	if !sawTerminal && finalState == A2AStateFailed {
-		_, _ = s.opencode.InterruptSession(context.Background(), binding.SessionID)
-	}
-	fullText := acc.String()
-	// If stream ended cleanly with no deltas (e.g., cached or fast completion), fetch final reply.
-	if fullText == "" && finalState == A2AStateCompleted {
-		if msgs, err := s.opencode.ListMessages(r.Context(), binding.SessionID, 20); err == nil {
-			replyText, errMsg, _ := extractLatestTurnReply(msgs)
-			fullText = replyText
-			if errMsg != "" && finalErr == "" {
-				finalErr = errMsg
-			}
-			if fullText != "" {
-				emit(A2AStreamEvent{
-					ArtifactUpdate: &A2AArtifactUpdateEvent{
-						TaskID:    task.ID,
-						ContextID: task.ContextID,
-						Artifact: A2AArtifact{
-							ArtifactID: artifactID,
-							Name:       "response",
-							Parts:      []A2APart{newTextPart(fullText)},
-						},
-						Append:    false,
-						LastChunk: true,
-					},
-				})
-			}
-		}
-	} else if emittedAny {
-		// Emit explicit empty-text closing chunk (`{"text":""}`) so streaming A2A clients know artifact is complete.
-		emit(A2AStreamEvent{
-			ArtifactUpdate: &A2AArtifactUpdateEvent{
-				TaskID:    task.ID,
-				ContextID: task.ContextID,
-				Artifact: A2AArtifact{
-					ArtifactID: artifactID,
-					Name:       "response",
-					Parts:      []A2APart{newTextPart("")},
-				},
-				Append:    true,
-				LastChunk: true,
-			},
-		})
-	}
-
-	s.finalizeTask(task, finalState, fullText, finalErr)
-	emitStatus(task.Status, true)
 }
 
 func (s *Server) executeA2ASubscribeTask(
@@ -1538,16 +1919,28 @@ func (s *Server) executeA2ASubscribeTask(
 		writeA2ARESTError(w, http.StatusInternalServerError, "INTERNAL", "streaming unsupported")
 		return
 	}
-	task, exists := s.state.GetTask(taskID)
-	if !exists {
-		if wrapJSONRPC {
-			writeRPCErrorWithReason(w, rpcID, -32001, "TASK_NOT_FOUND", "Task not found")
-		} else {
-			writeA2ARESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "TASK_NOT_FOUND", "task not found")
+
+	runner := s.runtime.GetRunner(taskID)
+	var sub *taskSubscription
+	var initialTask *A2ATask
+
+	if runner != nil {
+		sub = runner.Subscribe(true)
+		defer sub.unsub()
+		initialTask = sub.initialTask
+	} else {
+		task, exists := s.state.GetTask(taskID)
+		if !exists {
+			if wrapJSONRPC {
+				writeRPCErrorWithReason(w, rpcID, -32001, "TASK_NOT_FOUND", "Task not found")
+			} else {
+				writeA2ARESTErrorWithReason(w, http.StatusNotFound, "NOT_FOUND", "TASK_NOT_FOUND", "task not found")
+			}
+			return
 		}
-		return
+		normalizeTaskV1InPlace(task)
+		initialTask = task
 	}
-	normalizeTaskV1InPlace(task)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1555,111 +1948,52 @@ func (s *Server) executeA2ASubscribeTask(
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	emit := func(ev A2AStreamEvent) {
-		var payload any = ev
-		if wrapJSONRPC {
-			payload = jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      rpcID,
-				Result:  ev,
-			}
-		}
-		raw, mErr := json.Marshal(payload)
-		if mErr != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-		flusher.Flush()
-	}
-
 	// Per A2A v1.0 spec, SubscribeToTask emits the current Task snapshot first.
-	emit(A2AStreamEvent{Task: task})
-	if isTerminalTaskState(task.Status.State) {
+	s.writeSSEEvent(w, flusher, A2AStreamEvent{Task: initialTask}, wrapJSONRPC, false, rpcID)
+	if isTerminalTaskState(initialTask.Status.State) || initialTask.Status.State == A2AStateInputRequired || sub == nil {
 		return
 	}
 
-	lastState := task.Status.State
-	lastTS := task.Status.Timestamp
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
+	// If the task already streamed partial tokens before this subscriber joined, emit a single catch-up chunk.
+	if sub.catchupText != "" {
+		s.writeSSEEvent(w, flusher, A2AStreamEvent{
+			ArtifactUpdate: &A2AArtifactUpdateEvent{
+				TaskID:    initialTask.ID,
+				ContextID: initialTask.ContextID,
+				Artifact: A2AArtifact{
+					ArtifactID: sub.artifactID,
+					Name:       "response",
+					Parts:      []A2APart{newTextPart(sub.catchupText)},
+				},
+				Append:    false,
+				LastChunk: false,
+			},
+		}, wrapJSONRPC, false, rpcID)
+	}
 
 	for {
 		select {
 		case <-r.Context().Done():
+			// Disconnecting SubscribeToTask never cancels the underlying task.
 			return
-		case <-ticker.C:
-			cur, ok := s.state.GetTask(taskID)
-			if !ok {
+		case ev, open := <-sub.ch:
+			if !open {
 				return
 			}
-			normalizeTaskV1InPlace(cur)
-			if cur.Status.State != lastState || cur.Status.Timestamp != lastTS {
-				lastState = cur.Status.State
-				lastTS = cur.Status.Timestamp
-				for _, art := range cur.Artifacts {
-					emit(A2AStreamEvent{
-						ArtifactUpdate: &A2AArtifactUpdateEvent{
-							TaskID:    cur.ID,
-							ContextID: cur.ContextID,
-							Artifact:  art,
-							Append:    false,
-							LastChunk: true,
-						},
-					})
-				}
-				emit(A2AStreamEvent{
-					StatusUpdate: &A2AStatusUpdateEvent{
-						TaskID:    cur.ID,
-						ContextID: cur.ContextID,
-						Status:    cur.Status,
-					},
-				})
-				if isTerminalTaskState(cur.Status.State) {
-					return
-				}
-			}
+			s.writeSSEEvent(w, flusher, ev, wrapJSONRPC, false, rpcID)
 		}
 	}
-}
-
-func (s *Server) finalizeTask(task *A2ATask, state, replyText, errMsg string) {
-	nowTS := formatA2ATimestamp(s.now())
-	v1State := normalizeV1TaskState(state)
-	var statusMsg *A2AMessage
-	if replyText != "" {
-		statusMsg = &A2AMessage{
-			MessageID: "msg_" + uuid.Must(uuid.NewV7()).String(),
-			Role:      A2ARoleAgent,
-			ContextID: task.ContextID,
-			TaskID:    task.ID,
-			Parts:     []A2APart{newTextPart(replyText)},
-		}
-		task.Artifacts = []A2AArtifact{
-			{
-				ArtifactID: "art_" + uuid.Must(uuid.NewV7()).String(),
-				Name:       "response",
-				Parts:      []A2APart{newTextPart(replyText)},
-			},
-		}
-		task.History = append(task.History, *statusMsg)
-	} else if errMsg != "" {
-		statusMsg = &A2AMessage{
-			MessageID: "msg_" + uuid.Must(uuid.NewV7()).String(),
-			Role:      A2ARoleAgent,
-			ContextID: task.ContextID,
-			TaskID:    task.ID,
-			Parts:     []A2APart{newTextPart(errMsg)},
-		}
-	}
-	task.Status = A2ATaskStatus{
-		State:     v1State,
-		Message:   statusMsg,
-		Timestamp: nowTS,
-	}
-	s.state.PutTask(task)
 }
 
 func (s *Server) cancelA2ATask(ctx context.Context, taskID string) (*A2ATask, error) {
+	if runner := s.runtime.GetRunner(taskID); runner != nil {
+		snap, transitioned := runner.Cancel(ctx, "Task canceled by caller")
+		if !transitioned {
+			return nil, errTaskNotCancelable
+		}
+		return snap, nil
+	}
+
 	nowTS := formatA2ATimestamp(s.now())
 	task, transitioned, exists := s.state.CancelTask(taskID, nowTS)
 	if !exists {
@@ -1672,5 +2006,6 @@ func (s *Server) cancelA2ATask(ctx context.Context, taskID string) (*A2ATask, er
 	if sessID, ok := task.Metadata["session_id"].(string); ok && sessID != "" {
 		_, _ = s.opencode.InterruptSession(ctx, sessID)
 	}
+	s.notifyPush(task)
 	return task, nil
 }

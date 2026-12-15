@@ -12,12 +12,14 @@ import (
 )
 
 type ServerOptions struct {
-	Config    *ConfigReloader
-	OpenCode  *OpenCodeClient
-	Reviewer  *AutoReviewer
-	StatePath string
-	Logger    *slog.Logger
-	Clock     func() time.Time
+	Config            *ConfigReloader
+	OpenCode          *OpenCodeClient
+	Reviewer          *AutoReviewer
+	StatePath         string
+	Logger            *slog.Logger
+	Clock             func() time.Time
+	EventHubIdleGrace time.Duration
+	PushOptions       *PushDispatcherOptions
 }
 
 type ctxLockEntry struct {
@@ -31,6 +33,8 @@ type Server struct {
 	opencode   *OpenCodeClient
 	reviewer   *AutoReviewer
 	state      *A2AStateStore
+	push       *PushDispatcher
+	runtime    *TaskRuntime
 	logger     *slog.Logger
 	clock      func() time.Time
 	ctxLocksMu sync.Mutex
@@ -50,15 +54,62 @@ func NewServer(opts ServerOptions) *Server {
 	if reviewer == nil && opts.Config != nil && opts.OpenCode != nil {
 		reviewer = NewAutoReviewer(opts.Config, opts.OpenCode, logger)
 	}
-	return &Server{
+	pushOpts := PushDispatcherOptions{Logger: logger}
+	if opts.PushOptions != nil {
+		pushOpts = *opts.PushOptions
+		if pushOpts.Logger == nil {
+			pushOpts.Logger = logger
+		}
+	}
+	srv := &Server{
 		config:   opts.Config,
 		opencode: opts.OpenCode,
 		reviewer: reviewer,
 		state:    NewA2AStateStore(statePath),
+		push:     NewPushDispatcher(pushOpts),
 		logger:   logger,
 		clock:    opts.Clock,
 		ctxLocks: make(map[string]*ctxLockEntry),
 	}
+	srv.runtime = NewTaskRuntime(srv, opts.EventHubIdleGrace)
+	if srv.reviewer != nil {
+		srv.reviewer.SetEscalationHandler(srv.handlePermissionEscalated)
+	}
+	return srv
+}
+
+// Close shuts down the shared OpenCode SSE hub, cancels active task runners, and drains webhook workers.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	if s.runtime != nil {
+		s.runtime.Close()
+	}
+	if s.push != nil {
+		s.push.Close()
+	}
+}
+
+func (s *Server) handlePermissionEscalated(req OCPermissionRequest, rec PermissionReviewRecord) {
+	if s == nil || s.runtime == nil {
+		return
+	}
+	if s.runtime.PauseForPermission(req, rec.Reason, rec.Source) {
+		s.logger.Info("paused A2A task awaiting permission approval",
+			"request_id", req.ID, "session_id", req.SessionID, "action", req.Action, "source", rec.Source)
+	}
+}
+
+func (s *Server) notifyPush(task *A2ATask) {
+	if s == nil || s.push == nil || s.state == nil || task == nil {
+		return
+	}
+	configs := s.state.SnapshotPushConfigs(task.ID)
+	if len(configs) == 0 {
+		return
+	}
+	s.push.Enqueue(task, configs)
 }
 
 // Reviewer returns the server's AutoReviewer instance for launching its background watcher loop.
@@ -121,8 +172,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/tasks", s.handleA2ARESTListTasks)
 	mux.HandleFunc("GET /v1/tasks/{task_id}", s.handleA2ARESTGetTask)
 	mux.HandleFunc("POST /v1/tasks/{task_id}", s.handleA2ARESTTaskAction)
-	mux.HandleFunc("/v1/tasks/{task_id}/pushNotificationConfigs", s.handleA2ARESTPushConfigUnsupported)
-	mux.HandleFunc("/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}", s.handleA2ARESTPushConfigUnsupported)
+	mux.HandleFunc("POST /v1/tasks/{task_id}/pushNotificationConfigs", s.handleA2ARESTCreatePushConfig)
+	mux.HandleFunc("GET /v1/tasks/{task_id}/pushNotificationConfigs", s.handleA2ARESTListPushConfigs)
+	mux.HandleFunc("GET /v1/tasks/{task_id}/pushNotificationConfigs/{config_id}", s.handleA2ARESTGetPushConfig)
+	mux.HandleFunc("DELETE /v1/tasks/{task_id}/pushNotificationConfigs/{config_id}", s.handleA2ARESTDeletePushConfig)
 
 	// Authenticated OpenCode Harness HTTP + SSE passthrough (requires agent:admin scope).
 	// Exposed under /harness/* (canonical OpenCode harness endpoint) and /opencode/* (direct OpenCode alias).

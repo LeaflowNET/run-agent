@@ -75,6 +75,7 @@ func TestA2ACLICompatibility(t *testing.T) {
 		OpenCode:  ocClient,
 		StatePath: filepath.Join(dataRoot, ".leaflow", "a2a_state.json"),
 	})
+	defer srv.Close()
 	live := httptest.NewServer(srv.Routes())
 	defer live.Close()
 
@@ -180,10 +181,40 @@ func TestA2ACLICompatibility(t *testing.T) {
 	require.Error(t, err, out)
 	require.Contains(t, out, "TASK_NOT_CANCELABLE")
 
-	// 11. Unsupported push notification config must return structured PUSH_NOTIFICATION_NOT_SUPPORTED.
-	out, err = runA2A("task", "push-config", "list", "-a", live.URL, "-o", "json", "--auth", "Bearer "+a2aKeyPlain, asyncResp.ID)
-	require.Error(t, err, out)
-	require.Contains(t, out, "PUSH_NOTIFICATION_NOT_SUPPORTED")
+	// 11. Push notification config full CRUD via real `a2a task push-config` over BOTH JSON-RPC and REST,
+	// plus SSRF rejection of private/HTTP webhook URLs!
+	for _, transport := range []string{"jsonrpc", "rest"} {
+		cfgID := "cfg_" + transport
+		out, err = runA2A("task", "push-config", "create", "-a", live.URL, "--transport", transport,
+			"--auth", "Bearer "+a2aKeyPlain,
+			"--id", cfgID,
+			"--url", "https://hooks.example.com/a2a/"+transport,
+			"--token", "tok_"+transport,
+			"--auth-scheme", "Bearer",
+			"--auth-credentials", "cred_"+transport,
+			asyncResp.ID)
+		require.NoError(t, err, "transport=%s out=%s", transport, out)
+		require.Contains(t, out, "https://hooks.example.com/a2a/"+transport)
+
+		out, err = runA2A("task", "push-config", "get", "-a", live.URL, "--transport", transport,
+			"--auth", "Bearer "+a2aKeyPlain, asyncResp.ID, cfgID)
+		require.NoError(t, err, "transport=%s out=%s", transport, out)
+		require.Contains(t, out, cfgID)
+
+		out, err = runA2A("task", "push-config", "list", "-a", live.URL, "--transport", transport,
+			"-o", "json", "--auth", "Bearer "+a2aKeyPlain, asyncResp.ID)
+		require.NoError(t, err, "transport=%s out=%s", transport, out)
+		require.Contains(t, out, cfgID)
+
+		out, err = runA2A("task", "push-config", "delete", "-a", live.URL, "--transport", transport,
+			"--auth", "Bearer "+a2aKeyPlain, asyncResp.ID, cfgID)
+		require.NoError(t, err, "transport=%s out=%s", transport, out)
+	}
+
+	// SSRF guard must reject non-HTTPS or private loopback webhook URLs immediately.
+	out, err = runA2A("task", "push-config", "create", "-a", live.URL, "--auth", "Bearer "+a2aKeyPlain,
+		"--url", "http://127.0.0.1:9999/steal", asyncResp.ID)
+	require.Error(t, err, "expected SSRF webhook URL to be rejected, got: %s", out)
 
 	// 12. Multi-turn conversation with --context-id reuses the OpenCode session.
 	mockOC.mu.Lock()

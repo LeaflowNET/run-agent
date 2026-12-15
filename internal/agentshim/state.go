@@ -19,10 +19,66 @@ import (
 )
 
 const (
-	maxPersistedTasks    = 500
-	maxPersistedContexts = 500
-	maxInboundFileBytes  = 10 << 20 // 10 MiB per inbound A2A file part
+	maxPersistedTasks     = 500
+	maxPersistedContexts  = 500
+	maxPushConfigsPerTask = 8
+	maxInboundFileBytes   = 10 << 20 // 10 MiB per inbound A2A file part
 )
+
+// A2APushAuthInfo describes optional outbound authentication for A2A webhook push notifications.
+// A2A v1.0 uses singular `scheme`; legacy v0.3 `schemes` is accepted on input and normalized to `scheme`.
+type A2APushAuthInfo struct {
+	Scheme      string   `json:"scheme,omitempty"`
+	Schemes     []string `json:"schemes,omitempty"`
+	Credentials string   `json:"credentials,omitempty"`
+}
+
+// TaskPushNotificationConfig configures one webhook push endpoint bound to an A2A task.
+type TaskPushNotificationConfig struct {
+	ID             string           `json:"id"`
+	TaskID         string           `json:"taskId"`
+	URL            string           `json:"url"`
+	Token          string           `json:"token,omitempty"`
+	Authentication *A2APushAuthInfo `json:"authentication,omitempty"`
+}
+
+func normalizePushAuth(auth *A2APushAuthInfo) *A2APushAuthInfo {
+	if auth == nil {
+		return nil
+	}
+	scheme := strings.TrimSpace(auth.Scheme)
+	if scheme == "" {
+		for _, s := range auth.Schemes {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				scheme = trimmed
+				break
+			}
+		}
+	}
+	creds := strings.TrimSpace(auth.Credentials)
+	if scheme == "" && creds == "" {
+		return nil
+	}
+	return &A2APushAuthInfo{
+		Scheme:      scheme,
+		Credentials: creds,
+	}
+}
+
+func clonePushConfig(cfg *TaskPushNotificationConfig) *TaskPushNotificationConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	if cfg.Authentication != nil {
+		authCopy := *cfg.Authentication
+		if len(cfg.Authentication.Schemes) > 0 {
+			authCopy.Schemes = append([]string(nil), cfg.Authentication.Schemes...)
+		}
+		cp.Authentication = &authCopy
+	}
+	return &cp
+}
 
 var safeSegmentRE = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
@@ -36,24 +92,27 @@ type ContextBinding struct {
 }
 
 type a2aPersistedState struct {
-	Contexts map[string]*ContextBinding `json:"contexts"`
-	Tasks    map[string]*A2ATask        `json:"tasks"`
+	Contexts    map[string]*ContextBinding                       `json:"contexts"`
+	Tasks       map[string]*A2ATask                              `json:"tasks"`
+	PushConfigs map[string]map[string]*TaskPushNotificationConfig `json:"push_configs,omitempty"`
 }
 
-// A2AStateStore durably persists A2A contextId -> sessionID mappings and recent A2A tasks
-// under /data/.leaflow/a2a_state.json so context continuity survives container restarts.
+// A2AStateStore durably persists A2A contextId -> sessionID mappings, recent A2A tasks,
+// and per-task push notification configs under /data/.leaflow/a2a_state.json so state survives restarts.
 type A2AStateStore struct {
-	path     string
-	mu       sync.RWMutex
-	contexts map[string]*ContextBinding
-	tasks    map[string]*A2ATask
+	path        string
+	mu          sync.RWMutex
+	contexts    map[string]*ContextBinding
+	tasks       map[string]*A2ATask
+	pushConfigs map[string]map[string]*TaskPushNotificationConfig
 }
 
 func NewA2AStateStore(statePath string) *A2AStateStore {
 	s := &A2AStateStore{
-		path:     statePath,
-		contexts: make(map[string]*ContextBinding),
-		tasks:    make(map[string]*A2ATask),
+		path:        statePath,
+		contexts:    make(map[string]*ContextBinding),
+		tasks:       make(map[string]*A2ATask),
+		pushConfigs: make(map[string]map[string]*TaskPushNotificationConfig),
 	}
 	s.load()
 	return s
@@ -78,6 +137,9 @@ func (s *A2AStateStore) load() {
 	}
 	if st.Tasks != nil {
 		s.tasks = st.Tasks
+	}
+	if st.PushConfigs != nil {
+		s.pushConfigs = st.PushConfigs
 	}
 }
 
@@ -111,14 +173,16 @@ func (s *A2AStateStore) persistLocked() {
 		sort.Slice(list, func(i, j int) bool { return list[i].ts < list[j].ts })
 		for i := 0; i < len(list)-maxPersistedTasks; i++ {
 			delete(s.tasks, list[i].id)
+			delete(s.pushConfigs, list[i].id)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return
 	}
 	raw, err := json.MarshalIndent(a2aPersistedState{
-		Contexts: s.contexts,
-		Tasks:    s.tasks,
+		Contexts:    s.contexts,
+		Tasks:       s.tasks,
+		PushConfigs: s.pushConfigs,
 	}, "", "  ")
 	if err != nil {
 		return
@@ -294,21 +358,255 @@ func (s *A2AStateStore) ListTasks(filter A2AListTasksFilter) ([]*A2ATask, int) {
 	return page, total
 }
 
+// PutPushConfig registers or updates a push notification config for an existing task.
+// Returns errTaskNotFound if the task does not exist, or an error if the per-task config cap is exceeded.
+func (s *A2AStateStore) PutPushConfig(cfg *TaskPushNotificationConfig) (*TaskPushNotificationConfig, error) {
+	if cfg == nil || strings.TrimSpace(cfg.TaskID) == "" {
+		return nil, fmt.Errorf("taskId is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tasks[cfg.TaskID]; !exists {
+		return nil, errTaskNotFound
+	}
+	byID := s.pushConfigs[cfg.TaskID]
+	if byID == nil {
+		byID = make(map[string]*TaskPushNotificationConfig)
+		s.pushConfigs[cfg.TaskID] = byID
+	}
+	cp := clonePushConfig(cfg)
+	cp.ID = strings.TrimSpace(cp.ID)
+	if cp.ID == "" {
+		cp.ID = "push_" + uuid.Must(uuid.NewV7()).String()
+	}
+	cp.URL = strings.TrimSpace(cp.URL)
+	cp.Token = strings.TrimSpace(cp.Token)
+	cp.Authentication = normalizePushAuth(cp.Authentication)
+
+	if _, updating := byID[cp.ID]; !updating && len(byID) >= maxPushConfigsPerTask {
+		return nil, fmt.Errorf("task %q already has the maximum of %d push notification configs", cp.TaskID, maxPushConfigsPerTask)
+	}
+	byID[cp.ID] = cp
+	s.persistLocked()
+	return clonePushConfig(cp), nil
+}
+
+// GetPushConfig retrieves one push notification config for taskID.
+// Returns (cfg, taskExists, configExists).
+func (s *A2AStateStore) GetPushConfig(taskID, configID string) (*TaskPushNotificationConfig, bool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, exists := s.tasks[taskID]; !exists {
+		return nil, false, false
+	}
+	cfg, ok := s.pushConfigs[taskID][configID]
+	if !ok {
+		return nil, true, false
+	}
+	return clonePushConfig(cfg), true, true
+}
+
+// ListPushConfigs returns a paginated, ID-sorted slice of push configs for taskID.
+func (s *A2AStateStore) ListPushConfigs(taskID string, pageSize, offset int) (configs []*TaskPushNotificationConfig, total int, taskExists bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, exists := s.tasks[taskID]; !exists {
+		return nil, 0, false
+	}
+	byID := s.pushConfigs[taskID]
+	all := make([]*TaskPushNotificationConfig, 0, len(byID))
+	for _, cfg := range byID {
+		all = append(all, clonePushConfig(cfg))
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	total = len(all)
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []*TaskPushNotificationConfig{}, total, true
+	}
+	end := offset + pageSize
+	if end > total {
+		end = total
+	}
+	return all[offset:end], total, true
+}
+
+// DeletePushConfig deletes a push notification config for taskID.
+// Returns (taskExists, deleted).
+func (s *A2AStateStore) DeletePushConfig(taskID, configID string) (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tasks[taskID]; !exists {
+		return false, false
+	}
+	byID := s.pushConfigs[taskID]
+	if _, ok := byID[configID]; !ok {
+		return true, false
+	}
+	delete(byID, configID)
+	if len(byID) == 0 {
+		delete(s.pushConfigs, taskID)
+	}
+	s.persistLocked()
+	return true, true
+}
+
+// SnapshotPushConfigs returns a fast shallow-safe copy of all push configs attached to taskID.
+func (s *A2AStateStore) SnapshotPushConfigs(taskID string) []*TaskPushNotificationConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byID := s.pushConfigs[taskID]
+	if len(byID) == 0 {
+		return nil
+	}
+	out := make([]*TaskPushNotificationConfig, 0, len(byID))
+	for _, cfg := range byID {
+		out = append(out, clonePushConfig(cfg))
+	}
+	return out
+}
+
 func cloneA2ATask(t *A2ATask) *A2ATask {
 	if t == nil {
 		return nil
 	}
-	raw, err := json.Marshal(t)
-	if err != nil {
-		cp := *t
-		return &cp
+	cp := &A2ATask{
+		ID:        t.ID,
+		ContextID: t.ContextID,
+		Status:    cloneA2ATaskStatus(t.Status),
+		Metadata:  cloneAnyMap(t.Metadata),
 	}
-	var out A2ATask
-	if err := json.Unmarshal(raw, &out); err != nil {
-		cp := *t
-		return &cp
+	if len(t.Artifacts) > 0 {
+		cp.Artifacts = make([]A2AArtifact, len(t.Artifacts))
+		for i := range t.Artifacts {
+			cp.Artifacts[i] = cloneA2AArtifact(t.Artifacts[i])
+		}
 	}
-	return &out
+	if len(t.History) > 0 {
+		cp.History = make([]A2AMessage, len(t.History))
+		for i := range t.History {
+			cp.History[i] = *cloneA2AMessage(&t.History[i])
+		}
+	}
+	return cp
+}
+
+func cloneA2ATaskStatus(st A2ATaskStatus) A2ATaskStatus {
+	return A2ATaskStatus{
+		State:     st.State,
+		Message:   cloneA2AMessage(st.Message),
+		Timestamp: st.Timestamp,
+	}
+}
+
+func cloneA2AMessage(m *A2AMessage) *A2AMessage {
+	if m == nil {
+		return nil
+	}
+	cp := &A2AMessage{
+		MessageID: m.MessageID,
+		Role:      m.Role,
+		ContextID: m.ContextID,
+		TaskID:    m.TaskID,
+		Metadata:  cloneAnyMap(m.Metadata),
+	}
+	if len(m.Parts) > 0 {
+		cp.Parts = make([]A2APart, len(m.Parts))
+		for i := range m.Parts {
+			cp.Parts[i] = cloneA2APart(m.Parts[i])
+		}
+	}
+	return cp
+}
+
+func cloneA2APart(p A2APart) A2APart {
+	cp := A2APart{
+		Raw:       p.Raw,
+		URL:       p.URL,
+		MediaType: p.MediaType,
+		Filename:  p.Filename,
+		Data:      cloneAnyValue(p.Data),
+		Metadata:  cloneAnyMap(p.Metadata),
+		Type:      p.Type,
+	}
+	if p.Text != nil {
+		txt := *p.Text
+		cp.Text = &txt
+	}
+	if p.File != nil {
+		fc := *p.File
+		cp.File = &fc
+	}
+	return cp
+}
+
+func cloneA2AArtifact(a A2AArtifact) A2AArtifact {
+	cp := A2AArtifact{
+		ArtifactID:  a.ArtifactID,
+		Name:        a.Name,
+		Description: a.Description,
+		Metadata:    cloneAnyMap(a.Metadata),
+	}
+	if len(a.Parts) > 0 {
+		cp.Parts = make([]A2APart, len(a.Parts))
+		for i := range a.Parts {
+			cp.Parts[i] = cloneA2APart(a.Parts[i])
+		}
+	}
+	return cp
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = cloneAnyValue(v)
+	}
+	return cp
+}
+
+func cloneAnyValue(v any) any {
+	switch tv := v.(type) {
+	case nil, string, bool, int, int64, float64, float32:
+		return tv
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case []any:
+		out := make([]any, len(tv))
+		for i := range tv {
+			out[i] = cloneAnyValue(tv[i])
+		}
+		return out
+	case []string:
+		return append([]string(nil), tv...)
+	case map[string]string:
+		out := make(map[string]string, len(tv))
+		for k, val := range tv {
+			out[k] = val
+		}
+		return out
+	default:
+		// Rare custom nested type fallback: roundtrip only for unrecognized composite types.
+		raw, err := json.Marshal(tv)
+		if err != nil {
+			return tv
+		}
+		var cloned any
+		if err := json.Unmarshal(raw, &cloned); err != nil {
+			return tv
+		}
+		return cloned
+	}
 }
 
 // resolveWorkspaceDir computes and creates the jailed workspace directory for an A2A contextId.

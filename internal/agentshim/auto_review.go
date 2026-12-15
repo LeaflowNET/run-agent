@@ -49,10 +49,34 @@ type AutoReviewer struct {
 	clock    func() time.Time
 	sem      chan struct{}
 
-	mu       sync.Mutex
-	inFlight map[string]struct{}
-	seen     map[string]time.Time
-	history  []PermissionReviewRecord
+	mu         sync.Mutex
+	inFlight   map[string]struct{}
+	seen       map[string]time.Time
+	history    []PermissionReviewRecord
+	onEscalate func(OCPermissionRequest, PermissionReviewRecord)
+}
+
+// SetEscalationHandler registers an optional callback invoked whenever a permission review
+// escalates to manual approval (guardrail, model verdict, or fail-closed fallback).
+func (a *AutoReviewer) SetEscalationHandler(fn func(OCPermissionRequest, PermissionReviewRecord)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onEscalate = fn
+	a.mu.Unlock()
+}
+
+func (a *AutoReviewer) notifyEscalation(req OCPermissionRequest, rec PermissionReviewRecord) {
+	if a == nil || rec.Decision != "escalate" {
+		return
+	}
+	a.mu.Lock()
+	fn := a.onEscalate
+	a.mu.Unlock()
+	if fn != nil {
+		fn(req, rec)
+	}
 }
 
 func NewAutoReviewer(cfg *ConfigReloader, oc *OpenCodeClient, logger *slog.Logger) *AutoReviewer {
@@ -246,6 +270,14 @@ func (a *AutoReviewer) dispatchReview(ctx context.Context, req OCPermissionReque
 
 // ReviewRequest evaluates a single pending permission request synchronously (exported for direct unit testing).
 func (a *AutoReviewer) ReviewRequest(ctx context.Context, req OCPermissionRequest) PermissionReviewRecord {
+	rec := a.reviewRequestInternal(ctx, req)
+	if rec.Decision == "escalate" {
+		a.notifyEscalation(req, rec)
+	}
+	return rec
+}
+
+func (a *AutoReviewer) reviewRequestInternal(ctx context.Context, req OCPermissionRequest) PermissionReviewRecord {
 	st := a.config.State()
 	if st == nil {
 		return PermissionReviewRecord{
