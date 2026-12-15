@@ -81,7 +81,12 @@ COPY --from=shim-builder /out/leaflow-agent-shim /usr/local/bin/leaflow-agent-sh
 COPY entrypoint.sh /usr/local/bin/leaflow-agent-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/opencode /usr/local/bin/leaflow-agent-shim /usr/local/bin/leaflow-agent-entrypoint.sh
 
-RUN mkdir -p /data/workspace /data/sessions /data/.cache/npm /data/.cache/uv /data/.npm /data/.leaflow /etc/leaflow-agent /etc/opencode \
+# Keep user-installed npm/uv/pip CLIs, OpenCode plugins, and any custom Playwright browsers inside /data (persisted on Cloud Disk)
+ENV NPM_CONFIG_PREFIX=/data/.local \
+    PLAYWRIGHT_BROWSERS_PATH=/data/.cache/ms-playwright \
+    PATH=/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN mkdir -p /data/workspace /data/sessions /data/.local/bin /data/.config/opencode/plugins /data/.cache/npm /data/.cache/uv /data/.cache/ms-playwright /data/.npm /data/.leaflow /etc/leaflow-agent /etc/opencode \
     && chown -R 10001:10001 /data \
     && chown 10002:10001 /data/.leaflow \
     && chown 10002:0 /etc/opencode \

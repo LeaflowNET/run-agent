@@ -10,13 +10,15 @@ SHIM_UID="${LEAFLOW_SHIM_UID:-10002}"
 mkdir -p \
   "${DATA_ROOT}/workspace" \
   "${DATA_ROOT}/sessions" \
-  "${DATA_ROOT}/.config/opencode" \
+  "${DATA_ROOT}/.config/opencode/plugins" \
+  "${DATA_ROOT}/.local/bin" \
   "${DATA_ROOT}/.local/share/opencode" \
   "${DATA_ROOT}/.local/share/uv/tools" \
   "${DATA_ROOT}/.local/state" \
   "${DATA_ROOT}/.cache/npm" \
   "${DATA_ROOT}/.cache/uv" \
   "${DATA_ROOT}/.cache/pip" \
+  "${DATA_ROOT}/.cache/ms-playwright" \
   "${DATA_ROOT}/.npm" \
   "${DATA_ROOT}/.leaflow" \
   /etc/opencode
@@ -72,9 +74,12 @@ export XDG_DATA_HOME="${DATA_ROOT}/.local/share"
 export XDG_CACHE_HOME="${DATA_ROOT}/.cache"
 export XDG_STATE_HOME="${DATA_ROOT}/.local/state"
 export NPM_CONFIG_CACHE="${DATA_ROOT}/.cache/npm"
+export NPM_CONFIG_PREFIX="${DATA_ROOT}/.local"
 export UV_CACHE_DIR="${DATA_ROOT}/.cache/uv"
 export UV_TOOL_DIR="${DATA_ROOT}/.local/share/uv/tools"
 export PIP_CACHE_DIR="${DATA_ROOT}/.cache/pip"
+export PLAYWRIGHT_BROWSERS_PATH="${DATA_ROOT}/.cache/ms-playwright"
+export PATH="${DATA_ROOT}/.local/bin:${PATH}"
 
 # Enforce managed-platform guardrails: disable auto-update, outbound catalog fetch, free built-in models, and workspace config overrides.
 export OPENCODE_DISABLE_AUTOUPDATE=1
